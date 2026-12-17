@@ -28,11 +28,11 @@ struct Ds41Meta {
     std::vector<const char*> kp, vp;
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
-     * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
+     * tower's weights. `dspark`: by default one stage (blk.3) proposing blocks of 3, fed from layers
      * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
      * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
     explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
-                      bool engram = false) {
+                      bool engram = false, int stages = 1, int block = 3) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -63,9 +63,10 @@ struct Ds41Meta {
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
         if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
         if (dspark) {
+            const std::string ns = std::to_string(stages), size = std::to_string(block);
             const std::pair<const char*, const char*> dk[] = {
-                { "deepseek41.nextn_predict_layers", "1" },
-                { "deepseek41.dspark.block_size", "3" },
+                { "deepseek41.nextn_predict_layers", ns.c_str() },
+                { "deepseek41.dspark.block_size", size.c_str() },
                 { "deepseek41.dspark.noise_token_id", "5" },
                 { "deepseek41.dspark.target_layers", "1,2" },
                 { "deepseek41.dspark.markov_rank", "32" },
@@ -493,6 +494,86 @@ TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
             }
             CHECK(query > 0);
             CHECK(context > 0);
+        }
+    }
+}
+
+/* DSpark's context and query use different row ranges. Expand the device-only chains back to
+ * their single ops and compare both passes with the separate-op trace, including every row
+ * count. Exercise missing declarations (libref), resolution failures, and partial coverage. */
+TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
+    const char* names[] = { "rmsnorm_rope_roundtrip", "rope_rows_roundtrip", "mhc_collapse_rmsnorm" };
+    using Trace = std::vector<std::pair<std::string, int64_t>>;
+    for (int world : { 1, 3, 6 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Trace stock[2];
+            const int stages = world == 6 ? 3 : 1, block = world == 6 ? 5 : 3;
+            for (int mask : { 0, 1, 2, 4, 7, 8 }) {
+                Ds41Meta dm(2, false, true, 3, false, stages, block);
+                RadBuilder b;
+                b.kv_block = 2;
+                ds41_encs(b);
+                for (int i = 0; i < 3; ++i) {
+                    if (mask == 8) b.refuse.insert(names[i]);
+                    else if (!(mask & (1 << i))) b.undeclared.insert(names[i]);
+                }
+                auto c = ds41_ctx(RAD_BF16, rank, world);
+                c.max_spec = block;
+                REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+                const auto& m = *deepseek41::models[rank];
+                REQUIRE(m.dsp.on);
+                const auto trunk = kit(b, {}, { 12, 8 }, 0);
+                const auto context = context_pass(b, *trunk);
+                const auto query = query_pass(b, 2, block, block);
+                const auto passes = run_passes(b, deepseek41::step, { context.get(), query.get() }, rank, world);
+                REQUIRE(steps_ok(passes));
+                for (int pass : { 0, 1 }) {
+                    Trace expanded;
+                    int fused[3]{};
+                    for (const auto& issue : passes[pass]->issues) {
+                        const RecOp* op = b.op_of(issue.op);
+                        REQUIRE(op && op->resolved);
+                        const auto emit = [&](const char* name) { expanded.emplace_back(name, issue.n); };
+                        if (op->op == names[0] || op->op == names[1]) {
+                            const bool key = op->op == names[0];
+                            ++fused[key ? 0 : 1];
+                            CHECK_EQ(issue.n, pass ? 2 * block : 20);
+                            REQUIRE(param(op, "M") != nullptr);
+                            CHECK_EQ(param(op, "M")->ihi, pass ? m.dsp.Q : c.max_tok);
+                            CHECK_EQ(pint(op, "inverse"), key ? 0 : 1);
+                            REQUIRE_EQ(issue.opd.size(), key ? (size_t)5 : (size_t)3);
+                            const auto& d = m.dsp;
+                            CHECK_EQ(issue.opd[0].handle, !key ? d.o : pass ? d.kv_ : d.ckv);
+                            if (key) CHECK_EQ(issue.opd[2].handle, pass ? d.kvn : d.ckvn);
+                            CHECK(issue.opd.back().raw == passes[pass]->batch->positions);
+                            CHECK_EQ(pint(op, "block"), 32);
+                            CHECK(pstr(op, "format") == "fp8_e4m3");
+                            CHECK(pstr(op, "scale") == "ue8m0");
+                            if (key) emit("rmsnorm");
+                            emit("ds41_rope_rows");
+                            emit("quant_roundtrip");
+                        } else if (op->op == names[2]) {
+                            ++fused[2];
+                            CHECK_EQ(issue.n, 2 * block);
+                            REQUIRE_EQ(issue.opd.size(), (size_t)5);
+                            const auto& d = m.dsp;
+                            const bool ffn = issue.opd[4].handle == d.act.x;
+                            CHECK_EQ(issue.opd[0].handle, ffn ? d.h1 : d.h0);
+                            CHECK_EQ(issue.opd[1].handle, ffn ? d.pre_a : d.pre_f);
+                            CHECK_EQ(issue.opd[2].handle, d.x);
+                            emit("mhc_collapse");
+                            emit("rmsnorm");
+                        } else {
+                            emit(op->op.c_str());
+                        }
+                    }
+                    CHECK_EQ(fused[0], !m.zero && (mask & 1) ? stages : 0);
+                    CHECK_EQ(fused[1], pass && !m.zero && (mask & 2) ? stages : 0);
+                    CHECK_EQ(fused[2], pass && (mask & 4) ? (m.zero ? stages : 2 * stages) + 1 : 0);
+                    if (mask == 0) stock[pass] = expanded;
+                    else CHECK(expanded == stock[pass]);
+                }
+            }
         }
     }
 }
