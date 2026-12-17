@@ -650,6 +650,9 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
                 RadBuilder b;
                 b.kv_block = 2;
                 ds41_encs(b);
+                /* This matrix isolates the three original chains. The post + collapse
+                 * fusion has its own test, even when enabled in the environment. */
+                b.undeclared.insert("mhc_post_collapse_rmsnorm");
                 for (int i = 0; i < 3; ++i) {
                     if (mask == 8) b.refuse.insert(names[i]);
                     else if (!(mask & (1 << i))) b.undeclared.insert(names[i]);
