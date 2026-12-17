@@ -492,6 +492,13 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+TEST(expert_fast_adapt_is_opt_in) {
+    Config c;
+    CHECK(!c.expert_fast_adapt);
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(c.expert_fast_adapt);
+}
+
 TEST(prefill_map_cold_is_opt_in) {
     Config c;
     CHECK(!c.prefill_map_cold);

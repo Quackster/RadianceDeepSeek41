@@ -759,6 +759,94 @@ TEST(heat_caps_what_one_histogram_credits) {
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
 }
 
+TEST(short_expert_history_keeps_profile_separate_from_traffic) {
+    HeatFixture f;
+    const int32_t hot = f.unit_of_expert(7), other = f.unit_of_expert(6);
+    f.plan.adapt_trunk_layers = 1;
+    f.plan.units[(size_t)hot].profile_share = 0.125f;
+    f.plan.units[(size_t)other].profile_share = 2.0f;  /* invalid prior */
+    HeatEngine h;
+    CHECK_OK(h.init(f.plan, HeatParams{}));
+    CHECK_EQ(h.heat(hot), 12.0f);
+    CHECK_EQ(h.heat(other), 0.0f);
+    CHECK_EQ(h.stats().routed, (uint64_t)0);
+    const int32_t ids[] = {7, 6};
+    h.observe_ids(0, ids, nullptr, 2);
+    CHECK(std::fabs(h.heat(hot) - (12.0f * 0.95f + 1.5f)) < 1e-5f);
+    CHECK_EQ(h.heat(other), 1.0f);
+    CHECK_EQ(h.stats().routed, (uint64_t)2);
+    CHECK_EQ(h.stats().stream_bytes, (uint64_t)(2 * MiB));
+    const int32_t burst[] = {400, 800};
+    h.observe_ids(0, ids, burst, 2);
+    CHECK(std::fabs(h.heat(hot) - (12.9f * 0.30f + 4.0f)) < 1e-5f);
+    CHECK(std::fabs(h.heat(other) - 8.3f) < 1e-5f);
+    CHECK_EQ(h.stats().routed, (uint64_t)4);
+    CHECK_EQ(h.stats().stream_bytes, (uint64_t)(4 * MiB));
+    /* Reinit must discard the bonus, seed and short-history parameters. */
+    f.plan.adapt_trunk_layers = 0;
+    CHECK_OK(h.init(f.plan, HeatParams{}));
+    CHECK_EQ(h.heat(hot), 0.0f);
+    h.observe_ids(0, ids, nullptr, 2);
+    CHECK_EQ(h.heat(hot), 1.0f);
+    h.observe_ids(0, ids, burst, 2);
+    CHECK(h.heat(hot) > 100.0f);
+}
+
+TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
+    Fixture f;
+    f.prog.meta.n_layers = 40;
+    f.prog.meta.n_expert = 384;
+    f.prog.meta.n_expert_used = 6;
+    f.prog.ctx.world_size = 6;
+    /* Real counts and proportions in small aligned units. Reverse the order of the
+     * classes to check that the loan weights follow size, not declaration order. */
+    for (int l = 0; l < 43; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 0; e < (l < 40 ? 64 : 22); ++e) {
+            const int q = (l * 64 + e) % 20;
+            const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
+            layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e),
+                                     rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+        }
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 12, 64);
+    cfg.copyless_residents = true;
+    Plan before, after;
+    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
+    REQUIRE_EQ(run_plan(f.prog, cfg, &before, profile, 2, 0, 6), RAD_OK);
+    CHECK_EQ(before.adapt_trunk_layers, 0);
+    cfg.expert_fast_adapt = true;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, 6), RAD_OK);
+    CHECK_EQ(after.adapt_trunk_layers, 40);
+    CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
+    CHECK(count_tier(f.prog, after, Tier::VRAM) > count_tier(f.prog, before, Tier::VRAM));
+    const double weight[] = {0.5, 1.0, 1.5, 1.0};
+    const int64_t cap[] = {9, 18, 8, 3};
+    REQUIRE_EQ(after.classes.size(), (size_t)4);
+    for (const SlabClass& sc : after.classes) {
+        const size_t i = (size_t)sc.stride / 4096 - 1;
+        REQUIRE(i < 4);
+        CHECK_EQ(sc.loan_weight, weight[i]);
+        CHECK_EQ(sc.n_shadow, cap[i]);
+    }
+    HeatEngine h;
+    CHECK_OK(h.init(after, HeatParams{}));
+    CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
+    CHECK_EQ(h.heat(after.unit_of_weight[40*64 + 2]), 4.5f);
+    /* Wrong TP width, static placement and classic two-way demotions opt out. */
+    Plan fallback;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 4));
+    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+    cfg.deterministic = true;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
+    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+    cfg.deterministic = false;
+    cfg.copyless_residents = false;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
+    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+}
+
 TEST(heat_respects_the_move_budget) {
     HeatFixture hf;
     HeatEngine h;

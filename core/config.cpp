@@ -1061,6 +1061,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
+        opt_flag("--expert-fast-adapt",
+                 "use short routing history for TP6 DeepSeek V4.1 expert placement\n"
+                 "                                    with --copyless-residents and no disk tier. Use a decode\n"
+                 "                                    profile to seed the history. Off by default", &Config::expert_fast_adapt),
         opt_flag("--prefill-map-cold",
                 "on long single-sequence prefills, leave pooled experts unused\n"
                 "                                    in the preceding chunk in pinned memory. Saves staging\n"

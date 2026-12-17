@@ -723,6 +723,58 @@ int Planner::assign_layer_offload(Plan* p) {
     return rc;
 }
 
+/* --expert-fast-adapt is a decode policy. It assumes a rank owns 64 whole experts in
+ * each of 40 trunk layers. A replicated router with sharded experts has different histogram
+ * sizes. Leave it, static placement and file-backed staging alone. */
+static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
+    const Config& cfg = *in.config;
+    const auto& m = in.program->meta;
+    if (!cfg.expert_fast_adapt || !cfg.copyless_residents || !p->dynamic ||
+        in.world_size != 6 || m.n_layers != 40 || m.n_expert != 384 || m.n_expert_used != 6)
+        return;
+
+    int local[40] = {};
+    std::set<int32_t> trunk, draft;
+    for (const MoveUnit& u : p->units) {
+        if (u.expert < 0 || u.preplaced()) continue;
+        if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) return;
+        if (u.layer < m.n_layers) {
+            if (u.expert >= 64) return;
+            ++local[u.layer];
+            trunk.insert(u.slab_class);
+        } else {
+            draft.insert(u.slab_class);
+        }
+    }
+    for (int n : local) if (n != 64) return;
+    p->adapt_trunk_layers = (int32_t)m.n_layers;
+    RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers", p->adapt_trunk_layers);
+
+    /* Extra space for the larger, more frequently used experts in a three-rate model.
+     * These shadow caps are for the 35/55/10 percent split with a separate draft class.
+     * Their observed p95 counts of busy slots were 7/14/4/0. Keep the usual allocation for
+     * other splits. No dependency on the byte stride, declaration order or expert ids. */
+    if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
+    std::vector<int32_t> cls(trunk.begin(), trunk.end());
+    std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
+        return p->classes[(size_t)a].stride < p->classes[(size_t)b].stride;
+    });
+    auto& narrow = p->classes[(size_t)cls[0]];
+    auto& medium = p->classes[(size_t)cls[1]];
+    auto& wide = p->classes[(size_t)cls[2]];
+    const auto& head = p->classes[(size_t)*draft.begin()];
+    if (narrow.n_units != 896 || medium.n_units != 1408 || wide.n_units != 256 ||
+        (head.n_units != 60 && head.n_units != 66)) return;
+    narrow.loan_weight = 0.5;
+    wide.loan_weight = 1.5;
+    caps->assign(p->classes.size(), RAD_PLACE_SHADOW_SLOTS);
+    (*caps)[(size_t)cls[0]] = 9;
+    (*caps)[(size_t)cls[1]] = 18;
+    (*caps)[(size_t)cls[2]] = 8;
+    (*caps)[(size_t)*draft.begin()] = 3;
+    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps 9/18/8/3");
+}
+
 /* The initial expert residency. Non-conditional units go to VRAM first, since they are read
  * every pass; conditional units take the rest in rank_units order, and heat re-ranks from real
  * routing from the first dispatch.
@@ -766,6 +818,10 @@ int Planner::assign_expert_tiered(Plan* p) {
     /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
      * dense layer_offload fallback); each fill pass resets only its own entries. */
     const std::vector<Plan::Unfit> unfit_before = p->unfit;
+
+    /* Compute caps once for both sizing passes. Ring and file-tier reserves stay intact. */
+    std::vector<int64_t> shadow_caps;
+    if (!ssd_) fast_adapt(in_, p, &shadow_caps);
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging
@@ -865,6 +921,8 @@ int Planner::assign_expert_tiered(Plan* p) {
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
                 ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, resident[c]) : 0;
             p->classes[c].n_shadow = std::max(shadow, hot);
+            if (!shadow_caps.empty() && !ring && !hot)
+                p->classes[c].n_shadow = std::min(shadow, shadow_caps[c]);
             if (p->classes[c].n_shadow + ring <= 0) continue;
             /* Plus the slab's tail pad: a kernel assembling a packed code window from a wide read
              * reads a few bytes past the last slot, which would fault at the allocation's end. */
