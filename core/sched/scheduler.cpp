@@ -1805,6 +1805,24 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (checkpoint_pos) *checkpoint_pos = n_computed + want;
             }
         }
+        /* A cold prefill normally ends with the remainder of a full step. Start instead
+         * with that remainder rounded up to an eighth of a step, at least half a step.
+         * This brings forward the next chunk's read-ahead and leaves at least half a step
+         * at both ends, without adding a chunk. Never move a checkpoint: the whole prompt
+         * must precede the first interval, with no window, history or requested cut. */
+        if (cfg_.prefill_short_first && !cfg_.prefix_exact && cfg_.prefix_cache &&
+            cfg_.prefill_tail_snapshot && cfg_.prefill_span == 1 && geo_.span == 1 &&
+            !geo_.window_ckpt && !chat && keep_at <= 0 && checkpoint_pos && *checkpoint_pos < 0 &&
+            n_computed == 0 && want == budget && budget == cfg_.max_tok &&
+            n_target > budget && n_target < I && budget >= 8192 && budget % (8 * geo_.quantum) == 0 &&
+            stage_rows_ <= budget / 2 && r && !r->media && !r->score && !r->embed &&
+            r->output.empty() && n_target == (int64_t)r->prompt.size() &&
+            running_.empty() && waiting_.size() == 1 && plan_.e.empty() && took_.empty() &&
+            reqs_[(size_t)waiting_.front()]->req.get() == r) {
+            const int64_t rem = (n_target - 1) % budget + 1;
+            const int64_t tile = budget / 8;
+            want = std::max(budget / 2, (rem + tile - 1) / tile * tile);
+        }
         /* And one where the request asked (Request::checkpoint_at), on its quantum: the end of a
          * prefix other requests are about to start from. The history's end is kept beside it,
          * not in its place: the shared-head rule (admit_one) and the server's fan-out trunk set
