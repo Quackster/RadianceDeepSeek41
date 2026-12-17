@@ -793,6 +793,134 @@ TEST(ds41_dspark_coupling_fails_closed_but_missing_post_fusion_is_optional) {
     }
 }
 
+TEST(ds41_quantised_heads_use_gemm_weight_planes_and_return_fp32_logits) {
+    Ds41Meta dm(2, false, true, 3, false, 3, 5);
+    dm.meta.n_vocab = 129280;
+    for (int group : { 128, 256 }) for (int rank = 0; rank < 6; ++rank) {
+        auto c = ds41_ctx(RAD_BF16, rank, 6);
+        c.max_spec = 5;
+        c.max_tok = 1024;
+        c.max_out_rows = 128;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const auto weight = group == 128 ? rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) : rad_enc_iq8r();
+        b.encs.emplace_back("output.weight", weight);
+        b.encs.emplace_back("dspark.fc.weight", weight);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        const auto& d = m.dsp;
+        REQUIRE(d.on && d.head_cast && m.head_cast && m.wsc.count(m.head));
+        const auto& scale = b.weights[m.wsc.at(m.head) - 1];
+        const auto& codes = b.weights[m.head - 1];
+        CHECK_EQ(codes.d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(scale.d.dtype, (uint32_t)(group == 128 ? RAD_BF16 : RAD_U8));
+        CHECK_EQ(scale.d.shape[1], group == 128 ? 2 : 256);
+        CHECK_EQ(std::string(scale.d.planes), group == 128 ? "scale" : "scale,scale.1");
+        CHECK_EQ(scale.span_lo, codes.span_lo);
+        CHECK_EQ(scale.span_hi, codes.span_hi);
+        CHECK_EQ(scale.span_lo, m.g.vocab_off);
+        CHECK_EQ(scale.span_hi, m.g.vocab_off + m.g.n_vocab);
+        CHECK_EQ(m.g.n_vocab, rank == 5 ? 21120 : 21632);
+        CHECK_EQ(b.bufs[m.head_bf16 - 1].d.shape[0], 128);
+        CHECK_EQ(b.bufs[d.head_bf16 - 1].d.shape[0], d.Q);
+        RadBuilder small;
+        small.kv_block = 2;
+        small.encs = b.encs;
+        c.max_tok = 64;
+        c.shape_probe = 1;
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &c), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 64), 0);
+        REQUIRE_EQ(b.bufs.size(), small.bufs.size());
+        for (size_t j = 0; j < b.bufs.size(); ++j) {
+            CHECK_EQ(b.bufs[j].name, small.bufs[j].name);
+            CHECK(b.bufs[j].d.shape[0] >= small.bufs[j].d.shape[0]);
+        }
+        const auto trunk = kit(b, { 3 }, {});
+        const auto context = context_pass(b, *trunk);
+        const auto query = query_pass(b, 2, 5, 5);
+        const auto steps = run_passes(b, deepseek41::step, { trunk.get(), context.get(), query.get() }, rank, 6);
+        REQUIRE(steps_ok(steps));
+        for (int p : { 0, 1, 2 }) {
+            const auto& issues = steps[p]->issues;
+            const rad_op gemm = p == 0 ? m.head_op : p == 1 ? d.c_fc : d.head;
+            if (p == 1 && m.zero) { CHECK(issues.empty()); continue; }
+            const int64_t rows = p == 2 ? 10 : 3;
+            const int64_t k = p == 1 ? 512 : 256;
+            const auto w = p == 1 ? d.fc : m.head;
+            REQUIRE(m.qops.count(gemm));
+            const auto& wire = m.qops.at(gemm);
+            const auto* op = b.op_of(gemm);
+            REQUIRE(op && op->op == "gemm_nt_q");
+            CHECK_EQ(pint(op, "group"), group);
+            CHECK_EQ(pint(op, "K"), k);
+            CHECK_EQ(pint(op, "N"), p == 1 ? 256 : m.g.n_vocab);
+            CHECK_EQ(b.bufs[wire.codes - 1].d.shape[1], k);
+            CHECK_EQ(b.bufs[wire.scales - 1].d.shape[1], k / group);
+            CHECK(b.bufs[wire.codes - 1].d.shape[0] >= rows);
+            size_t i = 0;
+            while (i < issues.size() && issues[i].op != gemm) ++i;
+            REQUIRE(i > 0 && i < issues.size());
+            CHECK_EQ(issues[i - 1].op, wire.op);
+            CHECK_EQ(issues[i].n, rows);
+            const auto& args = issues[i].opd;
+            REQUIRE_EQ(args.size(), 7u);
+            CHECK_EQ(args[0].handle, wire.codes);
+            CHECK_EQ(args[1].handle, wire.scales);
+            CHECK_EQ(args[2].handle, w);
+            CHECK_EQ(args[3].handle, m.wsc.at(w));
+            CHECK_EQ(args[4].handle, p == 0 ? m.head_bf16 : p == 1 ? d.c : d.head_bf16);
+            if (p == 1) continue;
+            REQUIRE(i + 1 < issues.size());
+            const auto& cast = issues[i + 1];
+            CHECK_EQ(cast.op, p == 0 ? m.head_cast : d.head_cast);
+            CHECK_EQ(cast.n, rows);
+            CHECK_EQ(pstr(b.op_of(cast.op), "to"), "f32");
+            REQUIRE_EQ(cast.opd.size(), 2u);
+            CHECK_EQ(cast.opd[0].handle, args[4].handle);
+            CHECK_EQ(cast.opd[1].handle, p == 0 ? m.logits : d.logits);
+        }
+    }
+}
+
+TEST(ds41_quantised_grouped_output_writes_dense_tiles_then_copies_with_the_actual_stride) {
+    Ds41Meta dm(2, false, true);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.emplace_back("attn_output_a.", rad_enc_iq8r());
+    auto c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_spec = 3;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    REQUIRE_EQ(m.gr, 2);
+    REQUIRE(m.oa_group && m.dsp.oa_group);
+    const auto trunk = kit(b, { 3 }, {});
+    const auto query = query_pass(b, 1, 3, 3);
+    auto steps = run_passes(b, deepseek41::step, { trunk.get(), query.get() });
+    REQUIRE(steps_ok(steps));
+    for (int pass : { 0, 1 }) {
+        const auto& ops = steps[pass]->issues;
+        const auto& layers = pass ? m.dsp.st : m.layers;
+        const auto group = pass ? m.dsp.oa_group : m.oa_group;
+        for (const auto& layer : layers) for (size_t j = 0; j < 2; ++j) {
+            size_t i = 0;
+            while (i < ops.size() && ops[i].op != layer.o_a[j]) ++i;
+            REQUIRE(i > 0 && i + 1 < ops.size());
+            CHECK_EQ(ops[i - 1].opd[0].offset, (int64_t)j * 1024);
+            CHECK_EQ(ops[i - 1].opd[0].cols, 1024);
+            CHECK_EQ(ops[i].opd[4].handle, group);
+            CHECK_EQ(ops[i].opd[4].cols, 0);
+            const auto& copy = ops[i + 1];
+            CHECK_EQ(copy.op, layer.o_a_copy[j]);
+            CHECK_EQ(copy.opd[0].handle, group);
+            CHECK_EQ(copy.opd[1].handle, pass ? m.dsp.oa : m.oa);
+            CHECK_EQ(copy.opd[1].offset, (int64_t)j * m.c.o_rank);
+            CHECK_EQ(copy.opd[1].cols, m.c.o_rank);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* ==================================================================== opt-in decode switches */
