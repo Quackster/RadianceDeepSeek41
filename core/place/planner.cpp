@@ -723,37 +723,57 @@ int Planner::assign_layer_offload(Plan* p) {
     return rc;
 }
 
-/* --expert-fast-adapt is a decode policy. It assumes a rank owns 64 whole experts in
- * each of 40 trunk layers. A replicated router with sharded experts has different histogram
- * sizes. Leave it, static placement and file-backed staging alone. */
+/* --expert-fast-adapt is a decode policy: a short heat history on the trunk layers plus shadow
+ * caps sized from the routed traffic this rank actually sees. What it needs of the shape is the
+ * model's (40 trunk layers of a 384-expert top-6 router, the rate cohorts the loan weights and
+ * caps were measured on) and, from the plan, that this rank owns a whole contiguous window of
+ * experts, the same count in every trunk layer. The rank count is not one of its parameters: a
+ * replicated router with sharded experts gives every rank the same policy over a wider or narrower
+ * histogram, so the window and the caps come from the units, not from a world the pilot ran on.
+ * Anything else -- a sparse window, layers of different widths, static placement, file-backed
+ * staging -- leaves the policy off. */
 static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
     const Config& cfg = *in.config;
     const auto& m = in.program->meta;
     if (!cfg.expert_fast_adapt || !cfg.copyless_residents || !p->dynamic ||
-        in.world_size != 6 || m.n_layers != 40 || m.n_expert != 384 || m.n_expert_used != 6)
+        m.n_layers != 40 || m.n_expert != 384 || m.n_expert_used != 6)
         return;
 
-    int local[40] = {};
+    std::vector<int> local((size_t)m.n_layers, 0);
     std::set<int32_t> trunk, draft;
+    std::set<int32_t> draft_layers;
+    int32_t top_id = -1;
     for (const MoveUnit& u : p->units) {
         if (u.expert < 0 || u.preplaced()) continue;
         if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) return;
         if (u.layer < m.n_layers) {
-            if (u.expert >= 64) return;
-            ++local[u.layer];
+            top_id = std::max(top_id, u.expert);
+            ++local[(size_t)u.layer];
             trunk.insert(u.slab_class);
         } else {
             draft.insert(u.slab_class);
+            draft_layers.insert(u.layer);
         }
     }
-    for (int n : local) if (n != 64) return;
+    /* A unit is a whole expert and `u.expert` is this rank's own index for it (engine_bringup
+     * renumbers the profile into those), so the ids are distinct within a layer: a layer holding
+     * `top_id + 1` of them holds exactly the window [0, top_id]. A window that starts above zero
+     * -- a custom split -- is not a window this policy was priced on, and the equality leaves it. */
+    const int64_t per = top_id + 1;
+    if (per <= 0) return;
+    for (int n : local) if (n != per) return;
     p->adapt_trunk_layers = (int32_t)m.n_layers;
-    RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers", p->adapt_trunk_layers);
+    RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
+             "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
 
     /* Extra space for the larger, more frequently used experts in a three-rate model.
      * These shadow caps are for the 35/55/10 percent split with a separate draft class.
-     * Their observed p95 counts of busy slots were 7/14/4/0. Keep the usual allocation for
-     * other splits. No dependency on the byte stride, declaration order or expert ids. */
+     * Their observed p95 counts of busy slots were 7/14/4/0, on a rank holding 64 of the trunk's
+     * 384 experts and 20 of the drafter's 128. A replicated router keeps the picks that land in
+     * its own window, so the slots a rank needs are proportional to the experts it holds: each
+     * measured cap is scaled by this rank's count over the count it was measured at, rounded to
+     * the nearest slot and never raised above the default. Keep the usual allocation for other
+     * splits. No dependency on the byte stride, declaration order or expert ids. */
     if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
     std::vector<int32_t> cls(trunk.begin(), trunk.end());
     std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
@@ -763,16 +783,29 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
     auto& medium = p->classes[(size_t)cls[1]];
     auto& wide = p->classes[(size_t)cls[2]];
     const auto& head = p->classes[(size_t)*draft.begin()];
-    if (narrow.n_units != 896 || medium.n_units != 1408 || wide.n_units != 256 ||
-        (head.n_units != 60 && head.n_units != 66)) return;
+    const int64_t total = per * m.n_layers;
+    if (narrow.n_units * 20 != total * 7 || medium.n_units * 20 != total * 11 ||
+        wide.n_units * 10 != total || draft_layers.empty() ||
+        head.n_units % (int64_t)draft_layers.size())
+        return;
+    const int64_t per_draft = head.n_units / (int64_t)draft_layers.size();
+    if (per_draft < 2 || per_draft % 2) return;
+    auto cap = [](int64_t measured, int64_t held, int64_t measured_held) {
+        return std::min<int64_t>((2 * measured * held + measured_held) / (2 * measured_held),
+                                 RAD_PLACE_SHADOW_SLOTS);
+    };
     narrow.loan_weight = 0.5;
     wide.loan_weight = 1.5;
     caps->assign(p->classes.size(), RAD_PLACE_SHADOW_SLOTS);
-    (*caps)[(size_t)cls[0]] = 9;
-    (*caps)[(size_t)cls[1]] = 18;
-    (*caps)[(size_t)cls[2]] = 8;
-    (*caps)[(size_t)*draft.begin()] = 3;
-    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps 9/18/8/3");
+    (*caps)[(size_t)cls[0]] = cap(9, per, 64);
+    (*caps)[(size_t)cls[1]] = cap(18, per, 64);
+    (*caps)[(size_t)cls[2]] = cap(8, per, 64);
+    (*caps)[(size_t)*draft.begin()] = cap(3, per_draft, 20);
+    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps %lld/%lld/%lld/%lld "
+             "for %lld trunk and %lld draft experts a rank",
+             (long long)(*caps)[(size_t)cls[0]], (long long)(*caps)[(size_t)cls[1]],
+             (long long)(*caps)[(size_t)cls[2]], (long long)(*caps)[(size_t)*draft.begin()],
+             (long long)per, (long long)per_draft);
 }
 
 /* The initial expert residency. Non-conditional units go to VRAM first, since they are read
