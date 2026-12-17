@@ -406,6 +406,8 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             b.encs.emplace_back("blk.3.ffn_gate_up_exps", e);
             b.encs.emplace_back("blk.3.ffn_down_exps", e);
         }
+        b.encs.emplace_back("ffn_gate_up_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
+        b.encs.emplace_back("ffn_down_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         for (int i = 0; i < 72; ++i)
             b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
         REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);

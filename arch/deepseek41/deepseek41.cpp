@@ -1532,11 +1532,11 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
         const int64_t rows = cfg.rows;
         const bool i8 = cfg.expert_iqr || cfg.expert_i8;
         if (i8 || cfg.expert_mx) {
+            cfg.quantize_expert_input = 1;
             ActQ& input = i8 ? w.hr : w.h;
             if (cfg.expert_mx) {
                 input.group = w.eff.group = RAD_MX_GROUP;
                 input.ue8m0 = w.eff.ue8m0 = true;
-                cfg.quantize_mx_input = 1;
             }
             if (!(i8 ? input.q8 : input.q)) {
                 DS_TRY(input.declare_qs(b, nm, gx, nm.f("%s_input", tag), g.n_embd,
