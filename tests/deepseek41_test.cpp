@@ -3,6 +3,7 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "../libr4d/r4d_ds41_qkv.h"
 
 #include <cstring>
 #include <map>
@@ -870,4 +871,102 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.rank, (uint32_t)2);
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
+}
+
+TEST(ds41_qkv_linear_verification_only) {
+    for (int n = 1; n <= 8; ++n) {
+        RadBatch b{};
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = b.n_seq_decode = 1;
+        b.n_tok = b.n_tok_decode = b.n_out = n;
+        b.n_spec = n - 1;
+        CHECK_EQ(deepseek41::qkv_verify(&b), n == 3 || n == 6);
+        b.draft_pass = 1;
+        CHECK(!deepseek41::qkv_verify(&b));
+        b.draft_pass = 0;
+        b.n_seq = 2;
+        CHECK(!deepseek41::qkv_verify(&b));
+        b.n_seq = 1;
+        b.n_mm_rows = 1;
+        CHECK(!deepseek41::qkv_verify(&b));
+        b.n_mm_rows = 0;
+        --b.n_out;
+        CHECK(!deepseek41::qkv_verify(&b));
+    }
+}
+
+/* Mark each projection column by its global ID. A stand-in GEMM tags it
+ * with the row so a wrong offset or row stride fails at the gather. */
+TEST(ds41_qkv_projection_spans) {
+    alignas(16) static uint16_t q[1280 * 5120], kv[512 * 5120], x[6 * 5120], part[6 * 448];
+    for (int i = 0; i < 1280; ++i) q[i * 5120] = i;
+    for (int i = 0; i < 512; ++i) kv[i * 5120] = i + 1280;
+    auto mock = [](const RadArgs* a, RadStream) -> int {
+        const auto* t = a->t;
+        auto* w = static_cast<uint16_t*>(t[1].data);
+        auto* y = static_cast<uint16_t*>(t[2].data);
+        long long m, n, sk, chain;
+        if (!rad_args_geti(a, "M", &m) || !rad_args_geti(a, "N", &n) ||
+            !rad_args_geti(a, "sk", &sk) || !rad_args_geti(a, "chain", &chain) ||
+            m != t[0].shape[0] || n != t[1].shape[0] || n != t[2].shape[1] ||
+            chain != 1 || sk != (w[0] < 1280 ? 2 : 4)) return RAD_E_INVAL;
+        for (int r = 0; r < m; ++r)
+            for (int j = 0; j < n; ++j) y[r * t[2].stride[0] + j] = w[j * 5120] + 1800 * r;
+        return RAD_OK;
+    };
+    for (int world : { 4, 6 }) for (int m : { 3, 6 }) {
+        const RadParam p[] = { RAD_STR("dtype", "bf16"), RAD_INT("M", 6), RAD_INT("chain", 1) };
+        RadTensor t[4] = {};
+        auto mat = [&](int i, uint16_t* data, int rows, int cols) {
+            t[i].data = data; t[i].rank = 2; t[i].dtype = RAD_BF16;
+            t[i].shape[0] = rows; t[i].shape[1] = t[i].stride[0] = cols; t[i].stride[1] = 1;
+        };
+        mat(0, x, m, 5120); mat(1, q, 1280, 5120); mat(2, kv, 512, 5120); mat(3, part, m, 448);
+        RadArgs a{};
+        a.world_size = world; a.t = t; a.n_t = 4; a.p = p; a.n_p = 3;
+        std::vector<uint16_t> all(m * world * 448);
+        for (int rank = 0; rank < world; ++rank) {
+            a.rank = rank;
+            std::fill_n(part, 6 * 448, rank < 4 ? 65535 : 0);
+            if (rank < 4) {
+                REQUIRE_EQ(r4d_ds41_qkv_slice(&a, {}, mock), RAD_OK);
+            } else {
+                CHECK_EQ(r4d_ds41_qkv_slice(&a, {}, mock), RAD_E_INVAL);
+            }
+            for (int r = 0; r < m; ++r)
+                std::copy_n(part + 448 * r, 448, all.data() + 448 * (r * world + rank));
+        }
+        for (int r = 0; r < m; ++r)
+            for (int j = 0; j < world * 448; ++j)
+                REQUIRE_EQ(all[r * world * 448 + j], j < 1792 ? j + r * 1800 : 0);
+        a.rank = 2;
+        --t[3].stride[0];
+        CHECK_EQ(r4d_ds41_qkv_slice(&a, {}, mock), RAD_E_SHAPE);
+    }
+}
+
+TEST(ds41_qkv_declaration_keeps_all_ranks_in_the_same_gather) {
+    for (int world : { 4, 6 }) for (int rank = 0; rank < world; ++rank) {
+        RadBuilder b;
+        deepseek41::Model m{};
+        deepseek41::Layer l{};
+        m.g.world = world;
+        m.g.rank = rank;
+        m.g.max_tok = 8192;
+        m.zero = rank >= 4;
+        m.xn = 1; m.qr = 2; m.kv = 3; m.qkv_slice = 4; m.qkv_all = 5;
+        l.wq_a = 1; l.wkv = 2;
+        l.l = 2;
+        REQUIRE_EQ(deepseek41::qkv_ops(&b, m, l), RAD_OK);
+        CHECK(b.ops.empty());
+        l.l = 3;
+        REQUIRE_EQ(deepseek41::qkv_ops(&b, m, l), RAD_OK);
+        REQUIRE_EQ(b.ops.size(), m.zero ? 2u : 4u);
+        CHECK(b.ops[0].op == (m.zero ? "fill" : "ds41_qkv_slice"));
+        CHECK(b.ops[1].op == "all_gather");
+        if (!m.zero) {
+            m.wsc[l.wkv] = 3;
+            CHECK_EQ(deepseek41::qkv_ops(&b, m, l), RAD_E_UNSUPPORTED);
+        }
+    }
 }
