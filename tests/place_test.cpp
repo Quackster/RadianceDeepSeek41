@@ -3098,6 +3098,10 @@ TEST(a_continued_prefill_can_leave_unused_experts_at_their_pinned_addresses) {
     b.n_ahead = 0;
     pass(true);                          /* final chunk */
     pass(false);                         /* previous request already finished */
+    /* Both the events and the backing vector go away before the rig. Finish
+     * the asynchronous copies and the waits referencing those events first. */
+    CHECK_OK(m.sync_transfers());
+    CHECK_OK(rad_stream_sync(r.rig.s));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
 }
 
