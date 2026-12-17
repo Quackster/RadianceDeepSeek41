@@ -1765,6 +1765,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
+    const char* row_router = std::getenv("RADIANCE_DS41_ROUTE_ROWS");
+    s.cfg.router_prefill_rows = row_router && !std::strcmp(row_router, "1") &&
+                                g.n_vocab_all == 129280 && g.n_layer == 40;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));

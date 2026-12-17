@@ -366,6 +366,8 @@ struct MoeQ {
             void* arg = nullptr;
         };
         CalibExpHook calib_exp_hook{};
+        /* GlmRouter's distributed prefill selection, enabled by the caller. */
+        bool router_prefill_rows = false;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -1384,6 +1386,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rc.groups = c.n_group;
         rc.topk_groups = c.topk_group;
         rc.vl = src.router_bias_vl != nullptr ? 1 : 0;
+        rc.prefill_rows = c.router_prefill_rows;
         const GlmRouter::Wire wire{ c.router_k ? w.route : w.h.x, w.logits, w.ids, w.ew };
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
