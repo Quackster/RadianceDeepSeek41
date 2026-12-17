@@ -1090,6 +1090,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-short-first",
+                "rebalance a lone cold prompt's first and last chunks before\n"
+                "                                    its first checkpoint. Leaves at least half a step for the\n"
+                "                                    last chunk without adding a step. Needs --prefix-resume\n"
+                "                                    nearest. Off by default", &Config::prefill_short_first),
         opt_bool("--prefill-span-first", "MODE",
                 "off (default) | on -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"

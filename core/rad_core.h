@@ -1270,6 +1270,9 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
+    /* --prefill-short-first: use a smaller first chunk on a cold prefill to give the last
+     * chunk enough rows to use the same staging ring. Only under --prefix-resume nearest. */
+    bool    prefill_short_first = false;
     /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
      * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
