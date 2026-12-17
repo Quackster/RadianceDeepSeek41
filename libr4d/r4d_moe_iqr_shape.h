@@ -23,9 +23,16 @@ constexpr bool low_pack_form(unsigned bits, unsigned L) {
     return (bits == 1 && L == 15) || (bits == 2 && (L == 15 || L == 16));
 }
 
+/* The trunk's two projection shapes at top six: the fused gate/up as two parts over nine
+ * continuous trellis runs, and the down projection as one. The expert count is a rank's own
+ * window -- 64 on six ranks, 96 on four, 384 on one -- and none of the paths this gates cares:
+ * the run search walks the cohort's cumulative offsets and the packed map's entry bound is
+ * pack_cap(T, n_expert), both sized from the count they are handed, the launcher already refuses
+ * above r4d_moesort::kMaxExpert, and the row thresholds are routed slots (T = rows * top_k), not
+ * experts. What bounds the count is the model's own trunk width, as in moe_parts_fit. */
 constexpr bool ds41_projection(long long n, long long k, long long parts,
                                long long experts, long long top_k) {
-    return top_k == 6 && experts <= 64 &&
+    return top_k == 6 && experts >= 1 && experts <= 384 &&
            ((n == 4608 && k == 5120 && parts == 2) || (n == 5120 && k == 2304 && parts == 1));
 }
 

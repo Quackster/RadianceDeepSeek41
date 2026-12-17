@@ -105,7 +105,13 @@ The six-card PCN comparison checked capture and repeated replay, including the 3
 
 The loader supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 72,133 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. Full checkpoint performance at these widths remains unmeasured.
 
-The older row-sharded routing, fast adaptation and early promotion currently require six ranks. The last two are coupled through the planner. Separately, the low-rate packed and short-run IQR paths check for at most 64 experts per projection group. Smaller cohorts can still qualify at lower TP. The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives.
+The calibrated order file and packed KV are already rank-general; the remaining four paths are now rank-general as well, each carrying a host test:
+
+* Row-sharded routing splits the chunk's token rows, so a row belongs to exactly one rank and every selected id and weight is the replicated path's. It needs a world whose column split covers the expert columns: 384 gives that at 2, 3, 4, 6 and 8 and not at 5.
+* Fast adaptation reads its window off the plan -- a contiguous whole-expert window, the same count in every trunk layer -- and scales each shadow cap by the experts this rank holds: 9/18/8/3 at 64 trunk and 20 draft experts a rank, 14/27/12/5 at 96 and 32. Early promotion's step-side gate is the batch and the join barriers, one rank or eight alike.
+* The low-rate packed and short-run IQR paths are bounded by the trunk's own 384 experts rather than a rank's window: the count sizes the run search and the map's entry bound, and the row thresholds are routed slots.
+
+The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives. Every number in this document was measured on six cards; what these four do on four is the open measurement.
 
 ## Full-model follow-up
 

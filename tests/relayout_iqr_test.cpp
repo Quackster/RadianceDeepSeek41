@@ -298,6 +298,7 @@ TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
 }
 
 TEST(iqr_moe_low_rate_packed_map_scope) {
+    using r4d_iqr::ds41_projection;
     using r4d_iqr::low_pack_form;
     using r4d_iqr::low_pack_shape;
     CHECK(low_pack_form(1, 15));
@@ -307,11 +308,28 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     CHECK(!low_pack_form(3, 16));
     CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
     CHECK(low_pack_shape(5120, 2304, 1, 36, 6, 6 * 8192));
+    /* A rank's window of 64 (six ranks), 96 (four) or the whole 384 (one) is the same shape
+     * claim: the count sizes the run search and the map's entry bound, it does not bound them. */
+    CHECK(low_pack_shape(4608, 5120, 2, 64, 6, 6 * 4096));
+    CHECK(low_pack_shape(4608, 5120, 2, 96, 6, 6 * 4096));
+    CHECK(low_pack_shape(4608, 5120, 2, 384, 6, 6 * 4096));
     CHECK(!low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096 - 1));
-    CHECK(!low_pack_shape(4608, 5120, 2, 65, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 2, 385, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 2, 0, 6, 6 * 4096));
     CHECK(!low_pack_shape(4608, 5120, 1, 24, 6, 6 * 4096));
     CHECK(!low_pack_shape(5120, 2304, 1, 36, 4, 6 * 8192));
     CHECK(!low_pack_shape(5120, 2560, 1, 36, 6, 6 * 8192));
+
+    /* The short-run band's own gate: same shapes, and the count is a window again. The drafter's
+     * top three stays out of both, whatever the window. */
+    CHECK(ds41_projection(4608, 5120, 2, 64, 6));
+    CHECK(ds41_projection(4608, 5120, 2, 96, 6));
+    CHECK(ds41_projection(5120, 2304, 1, 96, 6));
+    CHECK(ds41_projection(5120, 2304, 1, 384, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 385, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 0, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 32, 3));
+    CHECK(!ds41_projection(4608, 5120, 3, 96, 6));
 }
 
 TEST(iqr_moe_compact_runs_cover_every_offset_window) {
