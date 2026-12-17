@@ -63,3 +63,20 @@ done
 ## Scope
 
 Adaptive 2/3/5-position drafting, inline context projection, full-vocabulary sampled correction, custom six-card peer exchange and calibrated row retirement remain outside this port.
+
+## Six-card integration checks
+
+The combined branch at `5eb7e348` built for gfx1201 with the architecture plugin, libr4d, libgeneric, libref, libavx and spechub. Keep libgeneric alongside libr4d when running the self-test. The three filter runs in this guide passed 132 checks in total, including the revised small-width top-k dispatch.
+
+The checkpoint was DeepSeek V4.1 Flash 1214 with mixed 1/2/3-bit trunk experts (1.75 bpw), a three-stage 2-bit DSpark drafter and an INT8 output head. Six RX 9070 XTs ran exact TP6 with the calibrated trunk order and expert profile, eight sequences, 262,144 tokens per sequence, 8,192 batched tokens and five draft positions. Both runs used `RADIANCE_DS41_EXPERT_RATES=1` and `RADIANCE_DS41_PACK_KV=1`.
+
+| Variant | Short checks | Sampled decode | Acceptance | 19,005 uncached prompt | Follow-up cache |
+|---|---:|---:|---:|---:|---|
+| Reference with mixed experts and packed KV | 9/9 | 37.18 tok/s | 36.63% | 528 tok/s | 0 tokens |
+| All optional paths below | 8/9 | stopped | — | — | — |
+
+The reference pooled 24 single-stream requests over eight prose and code prompts with three seed sets. Decode excludes the first token. The response checks passed 21/24, missing the same bicycle-shop story check across all three seeds. The cold prompt retrieved the expected codeword. Both follow-ups answered correctly but failed the cache-reuse requirement. The checkpoint interval was 65,536 with nearest resume.
+
+The second run enabled the DS41 switches for QKV sharding, split index, routing rows, fused all-reduce, DSpark fusion, QB normalization and Q deduplication, plus cold prefill mapping and short-first prefill. Two greedy outputs changed. On the Python task, the response reached 128 tokens before emitting the requested function. This run cannot establish which switch caused the difference or support an end-to-end speedup claim. Keep the options disabled by default.
+
+The opt-in `prefill-tail-64` change follows the measurements above. Host scheduler tests cover both the 19,005-token and 68,001-token cases. The six-card cache check is pending.
