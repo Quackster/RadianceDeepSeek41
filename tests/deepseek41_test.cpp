@@ -479,14 +479,19 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
     setenv(env.key, "1", 1);
-    for (bool mx : { false, true }) for (int rank = 0; rank < 6; ++rank) {
+    Ds41Option order("RADIANCE_DS41_EXPERT_ORDER", "");
+    for (int world : { 2, 4, 6 }) for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
+        // Each rate gets an even number per rank, including the smaller TP6 fixture.
+        const int total = world == 6 ? 72 : 384;
+        const int local = total / world;
+        const int per_rate = local / 3;
         Ds41Meta dm(2, false, true);
-        dm.meta.n_expert = 72;
+        dm.meta.n_expert = total;
         for (size_t i = 0; i < dm.k.size(); ++i) {
-            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = world == 6 ? "72" : "384";
             if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
         }
-        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, 6);
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
         c.max_spec = 3;
         RadBuilder b;
         b.kv_block = 2;
@@ -497,7 +502,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         }
         b.encs.emplace_back("ffn_gate_up_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         b.encs.emplace_back("ffn_down_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
-        for (int i = 0; i < 72; ++i)
+        for (int i = 0; i < total; ++i)
             b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", ds41_trellis(1 + i % 3));
         REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
         const auto& m = *deepseek41::models[rank];
@@ -511,7 +516,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
                 CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
                 continue;
             }
-            REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
+            REQUIRE_EQ(layer->expert_order.size(), (size_t)total);
             for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
                 REQUIRE(h && h <= b.weights.size());
                 CHECK(b.weights[h - 1].row_order == layer->expert_order);
@@ -519,8 +524,8 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
             CHECK(moe.op_hq != 0);
             CHECK(moe.gq_exp.op_quant != 0);
-            for (int i = 0; i < 12; ++i) {
-                const int id = 12 * rank + 3 * (i % 4) + i / 4;
+            for (int i = 0; i < local; ++i) {
+                const int id = local * rank + 3 * (i % per_rate) + i / per_rate;
                 CHECK_EQ(moe.gid(i), id);
             }
         }
