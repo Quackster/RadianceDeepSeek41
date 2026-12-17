@@ -1,4 +1,5 @@
 #pragma once
+#include "r4d_iqr.h"
 
 namespace r4d_iqr {
 
@@ -10,7 +11,9 @@ constexpr bool moe_parts_fit(long long n, long long k, long long parts, long lon
                              long long experts, long long top_k) {
     if (parts <= 0 || parts > 255 || n <= 0 || run <= 0 || n % (16 * parts)) return false;
     if ((n / parts) % run == 0) return true;
-    return parts == 2 && n == 4608 && k == 5120 && run == 512 && experts <= 384 && top_k == 6;
+    const bool main = top_k == 6 && experts <= 384;
+    const bool draft = top_k == 3 && experts <= 128;
+    return parts == 2 && n == 4608 && k == 5120 && run == 512 && (main || draft);
 }
 
 /* The low-rate packed map shares one weight decode across eight 16-row tiles.
@@ -20,10 +23,24 @@ constexpr bool low_pack_form(unsigned bits, unsigned L) {
     return (bits == 1 && L == 15) || (bits == 2 && (L == 15 || L == 16));
 }
 
+constexpr bool ds41_projection(long long n, long long k, long long parts,
+                               long long experts, long long top_k) {
+    return top_k == 6 && experts <= 64 &&
+           ((n == 4608 && k == 5120 && parts == 2) || (n == 5120 && k == 2304 && parts == 1));
+}
+
 constexpr bool low_pack_shape(long long n, long long k, long long parts,
                               long long experts, long long top_k, long long rows) {
-    return top_k == 6 && experts <= 64 && rows >= 6 * 4096 &&
-           ((n == 4608 && k == 5120 && parts == 2) || (n == 5120 && k == 2304 && parts == 1));
+    return rows >= 6 * 4096 && ds41_projection(n, k, parts, experts, top_k);
+}
+
+/* An expert cohort is a window of cumulative offsets. At most one nonempty
+ * run starts per live row of a tile. Always issue slot zero for the tail. */
+R4D_IQR_HD constexpr unsigned moe_run_slots(unsigned first, unsigned live,
+                                            unsigned r0, unsigned rN) {
+    const unsigned lo = first > r0 ? first : r0;
+    const unsigned hi = live < rN ? live : rN;
+    return hi > lo ? hi - lo : 1u;
 }
 
 }  // namespace r4d_iqr
