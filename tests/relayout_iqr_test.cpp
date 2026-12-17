@@ -90,7 +90,7 @@ struct W {
 };
 
 /* kind as r4d_iqr.h's Kind; V the grid's vector; L the trellis' state bits. */
-struct Case { uint32_t kind; int B, V, L; bool rot; };
+struct Case { uint32_t kind; int B, V, L; bool rot; int row_run = 0; };
 
 /* The planes of a weight of form `c`, codes at random and the auxiliary plane valid. */
 W make(const Case& c, int64_t N, int64_t K) {
@@ -100,12 +100,17 @@ W make(const Case& c, int64_t N, int64_t K) {
         rad_enc_clear(&w.enc);
         rad_enc_copy_str(w.enc.scheme, "trellis");
         rad_enc_add_plane(&w.enc, "codes", kU[c.B], 1, 1);
-        rad_enc_add_plane(&w.enc, "scale", RAD_F8E4M3, 1, 128);
-        rad_enc_add_plane(&w.enc, "scale.1", RAD_F32, 0, 0);
+        if (c.row_run) {
+            rad_enc_add_plane(&w.enc, "scale", RAD_F32, 1, 0);
+        } else {
+            rad_enc_add_plane(&w.enc, "scale", RAD_F8E4M3, 1, 128);
+            rad_enc_add_plane(&w.enc, "scale.1", RAD_F32, 0, 0);
+        }
         const int t = rad_enc_add_table(&w.enc, "trellis", RAD_I8, (int64_t)1 << c.L, 1);
-        w.enc.plane[t].block[0] = 256;
-        w.enc.plane[t].block[1] = c.L == 12 ? 0 : 32;
+        w.enc.plane[t].block[0] = c.row_run ? c.row_run : 256;
+        w.enc.plane[t].block[1] = c.row_run || c.L == 12 ? 0 : 32;
         if (c.kind == kTrellisMad) rad_enc_add_table(&w.enc, "trellis.mad", RAD_U32, 2, 1);
+        if (c.row_run) rad_enc_add_plane(&w.enc, "scale.col", RAD_F32, 0, 128);
     } else {
         w.enc = rad_enc_affine(kU[c.B], RAD_BF16, 1, 128);
         if (c.kind == kGrid) {
@@ -258,6 +263,7 @@ const Case kForms[] = {
     { kTrellis, 7, 1, 12, true }, { kTrellis, 4, 1, 14, true }, { kTrellis, 6, 1, 14, false },
     { kTrellisMad, 2, 1, 16, true }, { kTrellisMad, 3, 1, 16, true }, { kTrellisMad, 4, 1, 16, true },
     { kTrellisMad, 5, 1, 16, true }, { kTrellisMad, 6, 1, 16, true }, { kTrellisMad, 7, 1, 16, true },
+    { kTrellisMad, 1, 1, 15, true, 512 }, { kTrellisMad, 2, 1, 15, true, 512 },
 };
 
 }  // namespace
