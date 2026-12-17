@@ -11644,9 +11644,9 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
 }
 
 /* index_score at M rows of H index heads over NE compressed keys. */
-void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio) {
+void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
-    const int64_t D = 128, NE = 600, P0 = 2000;
+    const int64_t D = 128, P0 = 2000;
     const std::vector<int32_t> perm = perm_of(NE);
     const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
     if (!c.ok) return;
@@ -11710,6 +11710,9 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
         }
         if (score) {
             kvf8::score_case(pl, 1, 32, ratio);
+            /* Streamed FP8 decode, including unreachable keys and a partial block. */
+            kvf8::score_case(pl, 3, 32, ratio, 2051);
+            kvf8::score_case(pl, 8, 32, ratio, 2048);
             kvf8::score_case(pl, 3, 1, ratio);
             kvf8::score_case(pl, 3, 2, ratio);
             kvf8::score_case(pl, 5, 64, ratio);
