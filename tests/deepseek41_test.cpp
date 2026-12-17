@@ -368,6 +368,76 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_SPLIT_INDEX";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    for (int world : { 4, 6 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(1);
+        dm.meta.n_expert = 24;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.attention.output_group_count") dm.vp[i] = "4";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "24";
+            if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_tok = 8192;
+        c.max_ctx = 262144;
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        setenv(env.key, "1", 1);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        const auto& L = m.layers[1];
+        REQUIRE(L.i_join && m.sel_part);
+        REQUIRE_EQ(m.irows, 256);
+        RadBuildCtx probe = c;
+        probe.max_tok = 256;
+        probe.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 1;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 256), 0);
+        for (int t : { 1024, 2048, 2049, 4096, 8192 }) {
+            auto k = kit(b, {}, { t });
+            const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, world);
+            REQUIRE(steps_ok(steps));
+            const int passes = t == 8192 ? 2 : t == 2048 || t == 4096 ? 1 : 0;
+            const int part = passes ? t / (4 * passes) : 0;
+            int joins = 0, scores = 0, selected = 0;
+            for (const auto& issue : steps[0]->issues) {
+                if (issue.op == L.i_join) {
+                    CHECK_EQ(issue.n, part * 512);
+                    CHECK_EQ(issue.opd[1].offset, joins * part * 4 * 512);
+                    CHECK_EQ(issue.opd[1].rows, world * part);
+                    if (rank < 4) CHECK_EQ(selected, (joins + 1) * part);
+                    ++joins;
+                }
+                if (passes && rank < 4 && issue.op == L.i_topk) {
+                    CHECK_EQ(issue.opd.back().handle, m.sel_part);
+                    CHECK_EQ(issue.opd.back().offset, (selected % part) * 512);
+                    selected += (int)issue.n;
+                }
+                if (std::find(L.i_runs.begin(), L.i_runs.end(), issue.op) != L.i_runs.end()) {
+                    if (passes) {
+                        const int p = (joins * 4 + rank) * (part / 256) + scores % (part / 256);
+                        REQUIRE(p < (int)L.i_runs.size());
+                        CHECK_EQ(issue.op, L.i_runs[(size_t)p]);
+                    }
+                    ++scores;
+                }
+            }
+            CHECK_EQ(joins, passes);
+            CHECK_EQ(scores, rank >= 4 ? 0 : passes ? t / 1024 : (t + 255) / 256);
+        }
+    }
+}
+
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
  * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
  * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
