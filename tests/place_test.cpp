@@ -3021,6 +3021,86 @@ struct PrefillRig {
 };
 }  /* namespace */
 
+/* A zero last time is a prediction, not permission to discard a weight. Even an unexpected
+ * route to the skipped expert must find the original bytes. */
+TEST(a_continued_prefill_can_leave_unused_experts_at_their_pinned_addresses) {
+    PrefillRig r;
+    r.init(2, 8, 12, 64);
+    REQUIRE(!r.pw[0].empty() && !r.pw[1].empty());
+    Mover& m = r.rig.m;
+    std::vector<char> ring(16 * MiB);
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, ring.data(), nullptr, (int64_t)ring.size(), 64));
+    st.set_ring(st.ring_full());
+    struct History {
+        int step = -1;
+        int32_t counts[8] = {};
+    } h;
+    const rad_weight cold = r.pw[0].front();
+    const int e = r.f.prog.weights[cold].decl.group.expert;
+    REQUIRE(e >= 0 && e < 8);
+    for (auto& n : h.counts) n = 512;
+    h.counts[e] = 0;
+    st.set_history([](void* ud, int step, int32_t layer, int64_t* n) -> const int32_t* {
+        auto& h = *(History*)ud;
+        if (layer != 0) return nullptr;    /* no landed histogram on layer 1 */
+        h.step = step;
+        *n = 8;
+        return h.counts;
+    }, &h);
+
+    RadBatch b{};
+    b.phase = RAD_PHASE_PREFILL;
+    std::vector<uint64_t> seqs{123};
+    st.set_sequence(&seqs);
+    b.n_tok = b.max_q_len = b.n_ahead = 2048;
+    b.n_seq = 1;
+    auto pass = [&](bool mapped) {
+        const uint64_t before = m.stats().staged_bytes;
+        bool resync = false;
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, r.rig.s, &resync));
+        CHECK_OK(st.after_op(0, r.rig.s));
+        for (int l = 0; l < 2; ++l) {
+            const rad_op op = 2 + 2 * l;
+            CHECK_OK(st.before_op(op, r.rig.s, &resync));
+            for (rad_weight w : r.pw[l]) {
+                if (mapped && w == cold) CHECK(r.at_home({w}));
+                else CHECK(r.in_span({w}, ring.data(), (int64_t)ring.size()));
+            }
+            CHECK_OK(st.after_op(op, r.rig.s));
+        }
+        CHECK_OK(st.end_pass(r.rig.s));
+        CHECK(r.at_home(r.pw[0]) && r.at_home(r.pw[1]));
+        CHECK_EQ(m.stats().staged_bytes - before, (r.pw[0].size() + r.pw[1].size() - mapped) * MiB);
+        ++b.step;
+        b.max_ctx_len += (int32_t)b.n_tok;
+    };
+    pass(false);                         /* first chunk */
+    CHECK_EQ(h.step, -1);
+    pass(true);
+    CHECK_EQ(h.step, 0);
+    h.counts[(e + 1) % 8] = -1;
+    pass(false);                         /* invalid histogram */
+    h.counts[(e + 1) % 8] = 512;
+    ++b.step;
+    pass(false);                         /* intervening step */
+    ++b.max_ctx_len;
+    pass(false);                         /* non-contiguous context */
+    seqs[0] = 456;
+    st.set_sequence(&seqs);
+    pass(false);                         /* another sequence with matching context length */
+    b.n_seq = 2;
+    pass(false);                         /* concurrent prompts */
+    b.n_seq = 1;
+    pass(false);                         /* previous chunk was shared */
+    b.n_out = 1;
+    b.n_ahead = 0;
+    pass(true);                          /* final chunk */
+    pass(false);                         /* previous request already finished */
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+}
+
 /* The prefill stager's order over a pass of two routed layers: at the pass's first op the first
  * layer goes out, and the second too if the ring has room; each layer returns to its pool slots
  * when the next layer starts; nothing is staged in a pass that was not armed.

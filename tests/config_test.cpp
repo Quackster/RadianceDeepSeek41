@@ -492,6 +492,13 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+TEST(prefill_map_cold_is_opt_in) {
+    Config c;
+    CHECK(!c.prefill_map_cold);
+    CHECK_EQ(parse({ "--prefill-map-cold" }, &c), RAD_OK);
+    CHECK(c.prefill_map_cold);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;

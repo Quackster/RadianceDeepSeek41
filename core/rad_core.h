@@ -1179,6 +1179,9 @@ struct Config {
      * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
+    /* --prefill-map-cold: on continued prompts, leave pooled experts unused in the preceding
+     * chunk at their mapped addresses instead of copying them to the staging ring. */
+    bool    prefill_map_cold = false;
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their

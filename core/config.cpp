@@ -1061,6 +1061,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
+        opt_flag("--prefill-map-cold",
+                "on long single-sequence prefills, leave pooled experts unused\n"
+                "                                    in the preceding chunk in pinned memory. Saves staging\n"
+                "                                    traffic when routing is sparse and stable, but a newly\n"
+                "                                    used expert reads over the link. Off by default", &Config::prefill_map_cold),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",
