@@ -125,9 +125,10 @@ The output split at row 2304 preserves the trellis state across the midpoint
 for the main model (top six, up to 384 experts) and DSpark (top three,
 up to 128 experts). The 5120 × 2304 down weights have five 1024-row runs.
 
-Two independent opt-ins select different grids at top six with up to 64
-local experts. They apply to that gate and up projection and the 5120 × 2304
-down projection. Set them before launching a fresh process.
+Two independent opt-ins select different grids at top six with up to 384
+local experts (64 on six ranks, 96 on four, the whole trunk on one). They
+apply to that gate and up projection and the 5120 × 2304 down projection. Set
+them before launching a fresh process.
 
 | Setting | Grid |
 | --- | --- |

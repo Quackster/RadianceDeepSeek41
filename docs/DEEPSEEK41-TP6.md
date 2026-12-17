@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 # DeepSeek V4.1 Flash inference
+=======
+# DeepSeek V4.1 Flash across tensor-parallel widths
+>>>>>>> e2786089 (docs: record the TP4 unlock measurements and rank-general scope)
 
 These are experimental paths. Start with the default graph and a known-good checkpoint. Set environment variables consistently across all ranks before loading. Rebuild the graph after changing any switch.
 
@@ -29,7 +33,7 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | `--prefill-map-cold` | Two successive text chunks of at least 2,048 tokens. Change the subject of the second chunk so new experts can be selected. | Compare routes, staged bytes, device reads over the link and total prefill time. |
 | `--prefill-short-first` | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
 | `RADIANCE_DS41_SPLIT_INDEX=1` | Compare 2,048, 4,096 and 8,192 rows against an ineligible uneven height. | Check selected positions after the gather and rank participation, including ranks 4 and 5. |
-| `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at exact TP6. | Compare selected IDs and weights after removing rank padding. |
+| `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at TP2, TP4 and TP6. | Compare selected IDs and weights after removing rank padding. |
 | `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including the native gather and both pitched copies. |
 
 ## Reusing prompts shorter than the checkpoint interval
@@ -40,7 +44,11 @@ This can add a prefill step and consume a snapshot slot. Compare the first reque
 
 ## Packed KV cache
 
+<<<<<<< HEAD
 Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer model (512 latent columns and 128 index columns), both caches use packed rows by default. The table shows the existing `RADIANCE_DS41_PACK_KV` overrides. Start with a fresh cache whenever the layout changes.
+=======
+Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer model (512 latent columns and 128 index columns), set `RADIANCE_DS41_PACK_KV` before loading. Start with a fresh cache whenever the layout changes.
+>>>>>>> e2786089 (docs: record the TP4 unlock measurements and rank-general scope)
 
 | Setting | Global latent row | Index row | Sliding window row, including DSpark |
 |---|---|---|---|
@@ -103,7 +111,7 @@ The six-card PCN comparison checked capture and repeated replay, including the 3
 
 ## Other tensor parallel widths
 
-The loader supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 72,133 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. Full checkpoint performance at these widths remains unmeasured.
+The loader supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 72,133 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. TP2 has not been booted on this host: its cards are 16 GiB, while the target two-card deployment uses 32 GiB cards. The TP4 measurements below are on four RX 9070 16 GiB cards with the published 1214 container.
 
 The calibrated order file and packed KV are already rank-general; the remaining four paths are now rank-general as well, each carrying a host test:
 
@@ -111,7 +119,23 @@ The calibrated order file and packed KV are already rank-general; the remaining 
 * Fast adaptation reads its window off the plan -- a contiguous whole-expert window, the same count in every trunk layer -- and prices each rate class's spare slots on how many of its own experts this rank holds, at the per-expert rate the pilot measured (9 slots per 896 narrow, 18 per 1408 medium, 8 per 256 wide, 3 per 60 draft). So the caps are 9/18/8/3 on the pilot's rank, 14/27/12/5 on a four-rank rank holding the same deal at 96 experts, 27/32/24/10 on a two-rank rank holding 192, and 19/16/20/5 on a rank whose rates were not dealt evenly (48 narrow, 32 medium, 16 wide). The published 1214 file's cohorts are 144/204/36 a layer, which fails the even-deal rule at four ranks (204 is not a multiple of 8), so a four-rank serve of it sorts each window and lands somewhere in that last family. Early promotion's step-side gate is the batch and the join barriers, one rank or eight alike.
 * The low-rate packed and short-run IQR paths are bounded by the trunk's own 384 experts rather than a rank's window: the count sizes the run search and the map's entry bound, and the row thresholds are routed slots.
 
-The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives. Every number in this document was measured on six cards; what these four do on four is the open measurement.
+The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives. The pilot numbers above were measured on six cards; the TP4 unlock measurements below are separate.
+
+### TP4 unlock measurements (2026-12-18)
+
+The proof rig pins `embedding-placement: ram` and uses a 2,048 MiB host margin. Without that pin, the default resolver moves the 315.62 MiB embedding between RAM and VRAM as `MemAvailable` changes, which changes the expert resident set and the model's numerics. Bit-exact comparisons use `deterministic: true` and `num-speculative-tokens: 0`; packed-KV arms leave exactly their KV saving unclaimed so the weights budget and resident set stay the baseline's. The fast-adapt/early-promote comparison uses the serving shape with five draft positions.
+
+| Path | TP4 controlled result |
+|---|---|
+| `RADIANCE_DS41_PACK_KV=1` | Bit-identical token IDs and logprobs on all five probes; KV cache 433.80 → 225.77 MiB, weights budget unchanged at 10.11 GiB. |
+| `RADIANCE_DS41_PACK_KV=global` | Bit-identical on all five probes; KV cache 433.80 → 383.80 MiB, weights budget unchanged. |
+| `RADIANCE_DS41_ROUTE_ROWS=1` | Bit-identical on all five probes; the boot log declares world 4 with 96 columns per rank. |
+| `RADIANCE_DS41_SHORT_RUNS=2` | Bit-identical on all five probes; the launch log shows the TP4 window taking the short-run path. |
+| `RADIANCE_DS41_PACKED=1` with `SHORT_RUNS=1` | With an 8,192-token checkpoint interval, the packed map engages at 33,366 routed rows with eight tiles. The packaged series is bit-identical on all five probes. One cold sample: prefill 1,674.99 → 1,702.13 tok/s, decode 15.38 → 15.60 tok/s. |
+| `expert-fast-adapt` + `expert-early-promote` | Boots with 96 experts per rank, shadow caps 13/27/11/5 on rank 0, 2.10 GiB of seeded resident host copies and 0 B on disk. Early promotion engages at TP4 on step 1 with six decode rows; token IDs and logprobs match the five-draft baseline on all five probes. |
+| `RADIANCE_DS41_PACK_KV=window` | Tokens match, but the largest logprob delta is 0.290 on the probes. This mode is not parity-safe on the published 1214 checkpoint; use `1` or `global` for the parity-preserving layouts. |
+
+The packed-attention, index-top-k, index-score and `gemm_nt_f32` device self-tests pass on the four cards. The packed-IQR numbers above are a screen, not a closing quality measurement; a final candidate still needs the fixed-corpus KLD and longer speed runs.
 
 ## Full-model follow-up
 
