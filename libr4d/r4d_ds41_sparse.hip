@@ -236,6 +236,64 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
 }
 
+/* Single-sequence FP8 verification with one compressed entry per block. Keep
+ * eight dots in flight and stream the key eight values at a time instead of
+ * holding 128 floats per lane. Four waves share 32 entries. Preserve the
+ * scalar kernel's FMA order, bf16 rounding points and head reduction order. */
+template <class CH>
+__global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int EPB = 64, N = 8;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
+    const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
+    const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
+    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[j] : -1;
+    const bool valid = blk >= 0 && blk < a.nblk;
+    float* part = (float*)r4d_ds41_sparse_dyn;
+    if (valid) {
+        const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
+        const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales);
+        const auto* qrow = a.q + m * a.qr;
+        float dots[N] = {};
+#pragma unroll 1
+        for (int d = 0; d < 128; d += 8) {
+            const uint2 v = *(const uint2*)(b + d);
+            const float scale = ds_ue8m0s(s4 >> ((d >> 5) * 8));
+            const float2 lo = ds_e4m3x2<false>(v.x), hi = ds_e4m3x2<true>(v.x);
+            const float2 lo2 = ds_e4m3x2<false>(v.y), hi2 = ds_e4m3x2<true>(v.y);
+            const float k[8] = { lo.x * scale, lo.y * scale, hi.x * scale, hi.y * scale,
+                                 lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
+            uint4 q[N];
+#pragma unroll
+            for (int h = 0; h < N; ++h) q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+#pragma unroll
+            for (int h = 0; h < N; ++h) {
+                const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    dots[h] = __builtin_fmaf(bf16w_lo(qw[u]), k[2 * u], dots[h]);
+                    dots[h] = __builtin_fmaf(bf16w_hi(qw[u]), k[2 * u + 1], dots[h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < N; ++h) {
+            const float dot = ds_round_bf16(dots[h]);
+            const float wh = ds_round_bf16(ds_bf(a.w[m * a.wr + h0 + h]) * a.wscale);
+            part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+        }
+    }
+    __syncthreads();
+    if (h0 == 0 && j < a.C) {
+        float acc = 0.0f;
+        if (valid)
+            for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
+        a.sc[m * a.sr + j] = valid ? ds_round_bf16(acc) : -kDsInf;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 /* One thread an entry; HS waves of a block share 32 entries, each wave a slice of the heads (its
  * q then uniform, read through scalar loads). A thread holds its key as 128 floats. CH: the
  * chained form (r4d_chain.h), launched at decode heights when the row's `chain` is set; so for
@@ -1875,6 +1933,15 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    if (kf8 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
+        s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
+        s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
+        const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
+        constexpr unsigned lds = 32 * 64 * sizeof(float);
+        if (ds_chain(a, s.M))
+            return R4D_EMIT(stream, (ds41_index_score_decode<r4dchain>), grid, dim3(256), lds, s);
+        return R4D_EMIT(stream, (ds41_index_score_decode<R4dUnchained>), grid, dim3(256), lds, s);
+    }
     /* Prefill heights on WMMA (up to 32 heads, 16-byte q rows); the decode band on the scalar
      * kernel below (libref's bits). */
     if (s.M > kWmRows && H <= 32 && s.qr % 8 == 0 && aligned(s.q, 16) &&
