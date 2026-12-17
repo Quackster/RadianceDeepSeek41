@@ -18,6 +18,7 @@
 #include "r4d_fp8_frag.h"
 
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -302,6 +303,32 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     CHECK(!low_pack_shape(4608, 5120, 1, 24, 6, 6 * 4096));
     CHECK(!low_pack_shape(5120, 2304, 1, 36, 4, 6 * 8192));
     CHECK(!low_pack_shape(5120, 2560, 1, 36, 6, 6 * 8192));
+}
+
+TEST(iqr_moe_compact_runs_cover_every_offset_window) {
+    /* Include empty cohorts, nonzero starting rows, partial tiles, and a tail
+     * of dropped rows. One distinct expert per row maximizes the run count.
+     * Any histogram merging adjacent rows uses a prefix of these slots. */
+    int windows = 0, mismatches = 0;
+    for (unsigned t = 1; t <= 64; ++t)
+        for (unsigned first = 0; first <= t; ++first)
+            for (unsigned live = first; live <= t; ++live) {
+                ++windows;
+                for (unsigned r0 = 0; r0 < t; r0 += 16) {
+                    const unsigned rN = std::min(t, r0 + 16);
+                    unsigned want = 0, seen[16]{};
+                    for (unsigned r = r0; r < rN; ++r)
+                        if (r >= first && r < live) ++want;
+                    const unsigned slots = r4d_iqr::moe_run_slots(first, live, r0, rN);
+                    if (slots > 16) { ++mismatches; continue; }
+                    for (unsigned x = 0; x < 4; ++x)
+                        for (unsigned j = x; j < slots; j += 4) ++seen[j];
+                    for (unsigned j = 0; j < 16; ++j)
+                        if (seen[j] != (j == 0 || j < want ? 1u : 0u)) ++mismatches;
+                }
+            }
+    CHECK_EQ(windows, 47904);
+    CHECK_EQ(mismatches, 0);
 }
 
 /* The trellis tile at every CPU level this host has: each level's vector unpack, transpose and

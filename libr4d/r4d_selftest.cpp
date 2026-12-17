@@ -39983,6 +39983,8 @@ static void device_phase(const Plugin& pl) {
             /* One-bit computed trellis on r4d. The row scales and run span the gate and up parts. */
             moe_iqr_case(pl, { "decode gate/up", 1, 15, 512, 6, 6, 3, 4608, 4608, 5120, 5120, 2, false, 2 });
             moe_iqr_case(pl, { "prefill down", 1, 15, 512, 8, 6, 97, 1024, 1024, 512, 512, 1, true, 7 });
+            /* The compact decode grid can loop past four runs and spans a dropped final tile. */
+            moe_iqr_case(pl, { "verify down", 2, 15, 512, 16, 6, 6, 5120, 5120, 2304, 2304, 1, true, 4 });
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
             moe_iqr_pack_case(pl, 4096, false);

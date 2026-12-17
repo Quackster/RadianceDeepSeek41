@@ -116,6 +116,34 @@ diverge by about 1 ULP.
 6. Add a case to `libr4d/r4d_selftest.cpp` so the row is called at least once; a row without one
    reports `no smoke case`.
 
+## DeepSeek low-bit IQR experts
+
+The routed and dense IQR kernels support one-bit computed trellises with
+15 state bits, one FP32 scale per row and an FP32 factor per 128 columns.
+DeepSeek's combined 4608 × 5120 gate and up weight has nine 512-row runs.
+The output split at row 2304 preserves the trellis state across the midpoint.
+
+Two independent opt-ins select different grids at top six with up to 64
+local experts. They apply to that gate and up projection and the 5120 × 2304
+down projection. Set them before launching a fresh process.
+
+| Setting | Grid |
+| --- | --- |
+| `RADIANCE_DS41_PACKED=1` | Starting at 4096 tokens, share a weight decode across eight 16-row tiles for U1/L15, U2/L15 and U2/L16. Keep the usual scratch and address checks. |
+| `RADIANCE_DS41_SHORT_RUNS=1` | For decode steps up to 64 routed slots, search two expert offsets per lane and skip impossible runs. |
+| `RADIANCE_DS41_SHORT_RUNS=2` | Also issue four workgroups per 16-row tile and weight tile group. Each workgroup handles further runs at a stride of four. |
+
+Run the device checks on an available RDNA4 card. The selftest compares the
+routed GEMM against the dense row, checks packed output bytes against the
+run map and checks the prefix at a checkpoint split.
+
+```sh
+for mode in 0 1 2; do
+    RADIANCE_DS41_SHORT_RUNS=$mode RADIANCE_DS41_PACKED=1 \
+        r4d_selftest /path/to/libr4d.so --case moe_gemm_iqr || exit 1
+done
+```
+
 ## Measuring W4 and BF16 decode GEMMs
 
 `r4d_selftest <libr4d.so> --perfw4 N K M [iters]` sweeps configurations of the asymmetric
