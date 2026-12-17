@@ -786,6 +786,21 @@ TEST(a_short_first_chunk_keeps_the_step_count_and_read_ahead) {
     }
 }
 
+TEST(short_first_checks_actual_chunks_against_the_stage_floor) {
+    for (int floor : {4097, 7168, 7169}) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = 65536;
+        f.cfg.prefill_short_first = true;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(floor);
+        REQUIRE(f.submit(23067, 1) != 0);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_tok, floor <= 7168 ? 7168 : 8192);
+        f.commit_plain();
+    }
+}
+
 TEST(short_first_preserves_exact_shared_history_and_checkpoint_boundaries) {
     for (int i = 0; i < 8; ++i) {
         Fixture f(4096, 64, 8192, 32768);
