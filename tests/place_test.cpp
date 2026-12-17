@@ -3080,6 +3080,19 @@ TEST(a_continued_prefill_can_leave_unused_experts_at_their_pinned_addresses) {
     CHECK_EQ(h.step, -1);
     pass(true);
     CHECK_EQ(h.step, 0);
+    // A previously cold expert received traffic. Even at one hit it
+    // must be copied again, then returned to mapping on the next zero.
+    h.counts[e] = 1;
+    pass(false);
+    h.counts[e] = 0;
+    pass(true);
+    // The hint needs a full local sample even when the chunk is long.
+    for (auto& n : h.counts) n = 0;
+    h.counts[(e + 1) % 8] = 2047;
+    pass(false);
+    for (auto& n : h.counts) n = 512;
+    h.counts[e] = 0;
+    pass(true);
     h.counts[(e + 1) % 8] = -1;
     pass(false);                         /* invalid histogram */
     h.counts[(e + 1) % 8] = 512;
