@@ -22,7 +22,9 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
-        /* Opt in to splitting prefill routing by rows on exact TP6. */
+        /* Opt in to splitting prefill routing by rows: each rank routes a contiguous run of the
+         * chunk's rows in full and the ranks join the selected ids and weights. Needs a world of
+         * two or more whose column split covers the expert columns. */
         bool prefill_rows = false;
     };
     struct Src {
@@ -39,47 +41,59 @@ struct GlmRouter {
     rad_op op_project = 0, op_select = 0, op_select_vl = 0;
     SplitF32Proj split{};
 
-    /* Each rank selects the top six from all 384 experts for its contiguous
-     * run. Join just IDs and weights, 12 words per row instead of 384.
-     * Keep the existing full projection and selection (including correction
-     * and normalization). A run of eight rows fills both a GEMM tile and
-     * whole 16-byte gather words. Only the last run can have padding. */
+    /* Each rank selects the top six from all 384 experts for its contiguous run of token rows,
+     * then the ranks join just the IDs and weights: 2 * top_k words per row instead of `experts`
+     * logits each. Keep the existing full projection and selection (including correction and
+     * normalization): a row belongs to one rank, so every value is the replicated path's.
+     * A run of eight rows fills both a GEMM tile and whole 16-byte gather words, so each rank's
+     * run is a multiple of eight and only the last one can be short. */
     rad_buf row_ids = 0, row_weights = 0;
     rad_op zero_ids = 0, zero_weights = 0, gather_ids = 0, gather_weights = 0;
     rad_op copy_ids = 0, copy_weights = 0;
 
-    static int64_t row_pitch(int64_t n) { return ((n + 47) / 48) * 8; }
+    /* Rows a rank takes: the share rounded up to a whole 8-row run, so world * pitch covers every
+     * row and the gather's per-rank slice is a whole number of words. */
+    static int64_t row_pitch(int64_t n, int64_t world) {
+        return ((n + 8 * world - 1) / (8 * world)) * 8;
+    }
 
     int declare_rows(RadBuilder* b, Names& nm, const char* name) {
-        if (!c.prefill_rows || g.world != 6 || !g.wire_exact || g.n_embd != 5120 ||
+        /* The rank count is not a limit of this path: each rank projects and selects its own rows
+         * in full, and the join is an all_gather whose shape rule sizes the message from
+         * world * numel and whose kernels are per rank count (r4d_rows.cpp's ar_gather_2rank,
+         * ar_gather_4rank, ar_gather_8rank). What it does need is the column split beside it --
+         * short steps route through that, so a rank must hold a whole number of expert columns. */
+        if (!c.prefill_rows || g.world < 2 || !g.wire_exact || g.n_embd != 5120 ||
             c.experts != 384 || c.top_k != 6 || c.groups != 1 || !c.score ||
-            std::strcmp(c.score, "sqrtsoftplus") || split.cols != 64)
+            std::strcmp(c.score, "sqrtsoftplus") || split.cols * g.world != c.experts)
             return RAD_OK;
         /* The sizing declarations include bands below the runtime threshold.
          * Keep the same handles in all bands, with views bounded by each band. */
         const int64_t n = std::min<int64_t>(c.rows, 8192);
-        const int64_t pitch = std::min(n, row_pitch(n));
-        row_ids = decl_b(b, nm.f("%s.row_ids", name), RAD_I32, { 6 * pitch, 6 });
-        row_weights = decl_b(b, nm.f("%s.row_weights", name), RAD_F32, { 6 * pitch, 6 });
+        const int64_t pitch = std::min(n, row_pitch(n, g.world));
+        row_ids = decl_b(b, nm.f("%s.row_ids", name), RAD_I32, { g.world * pitch, c.top_k });
+        row_weights = decl_b(b, nm.f("%s.row_weights", name), RAD_F32, { g.world * pitch, c.top_k });
         if (!row_ids || !row_weights) return RAD_E_INVAL;
         auto zero = [&](rad_buf dst, const char* dtype) {
-            return rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, pitch), RAD_INT("n", 6),
-                           RAD_STR("dtype", dtype), RAD_F64("value", 0.0)), RAD_NOWEIGHTS),
+            return rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, pitch),
+                           RAD_INT("n", c.top_k), RAD_STR("dtype", dtype),
+                           RAD_F64("value", 0.0)), RAD_NOWEIGHTS),
                       {}, { dst });
         };
         auto gather = [&](rad_buf src, rad_buf dst) {
             /* all_gather moves bytes. f32 specifies the wire word size for
              * both payloads. The IDs stay i32 through selection and copy. */
-            return rw(b, RAD_OP(b, "all_gather", RAD_PARAMS(RAD_INT("world_size", 6),
-                           RAD_RANGE("numel", 6, pitch * 6), RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+            return rw(b, RAD_OP(b, "all_gather", RAD_PARAMS(RAD_INT("world_size", g.world),
+                           RAD_RANGE("numel", c.top_k, pitch * c.top_k),
+                           RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
                       { src }, { dst });
         };
         zero_ids = zero(w.ids, "i32");
         zero_weights = zero(w.weights, "f32");
         gather_ids = gather(w.ids, row_ids);
         gather_weights = gather(w.weights, row_weights);
-        copy_ids = cast_op(b, n, 6, "i32", "i32", row_ids, w.ids);
-        copy_weights = cast_op(b, n, 6, "f32", "f32", row_weights, w.weights);
+        copy_ids = cast_op(b, n, c.top_k, "i32", "i32", row_ids, w.ids);
+        copy_weights = cast_op(b, n, c.top_k, "f32", "f32", row_weights, w.weights);
         return zero_ids && zero_weights && gather_ids && gather_weights && copy_ids && copy_weights
                    ? RAD_OK : RAD_E_INVAL;
     }
@@ -97,7 +111,7 @@ struct GlmRouter {
         /* At least 1024 rows puts every rank above the 64-row tile
          * threshold, even after trimming the final rank's run. Both
          * projection widths use the same 8-by-4 FP32 reduction. */
-        const int64_t pitch = row_pitch(rows), off = g.rank * pitch;
+        const int64_t pitch = row_pitch(rows, g.world), off = g.rank * pitch;
         const int64_t count = std::min(pitch, rows - off);
         RAD_ISSUE_N(ctx, op_project, count, brow_slice(w.input, off, count, g.n_embd),
                     RAD_W(projection), brows(w.logits, count));
@@ -106,8 +120,10 @@ struct GlmRouter {
             RAD_ISSUE_N(ctx, zero_weights, pitch, brows(w.weights, pitch));
         }
         select(ctx, count);
-        RAD_ISSUE_N(ctx, gather_ids, pitch * 6, brows(w.ids, pitch), brows(row_ids, 6 * pitch));
-        RAD_ISSUE_N(ctx, gather_weights, pitch * 6, brows(w.weights, pitch), brows(row_weights, 6 * pitch));
+        RAD_ISSUE_N(ctx, gather_ids, pitch * c.top_k, brows(w.ids, pitch),
+                    brows(row_ids, g.world * pitch));
+        RAD_ISSUE_N(ctx, gather_weights, pitch * c.top_k, brows(w.weights, pitch),
+                    brows(row_weights, g.world * pitch));
         RAD_ISSUE_N(ctx, copy_ids, rows, brows(row_ids, rows), brows(w.ids, rows));
         RAD_ISSUE_N(ctx, copy_weights, rows, brows(row_weights, rows), brows(w.weights, rows));
         return true;

@@ -1641,39 +1641,53 @@ struct RouteRun {
 } // namespace
 
 TEST(ds41_tp6_router_declares_the_same_gathers_in_all_bands) {
+    /* Worlds 2, 3, 4, 6 and 8 all split 384 expert columns evenly, so all of them get the row
+     * split; five does not (384 % 5), and that one is the negative below. */
+    for (const int world : { 2, 3, 4, 6, 8 })
     for (int rows : { 1, 64, 256, 1024, 4096, 8192, 16384 }) {
-        RouteRun run(5, rows);
+        RouteRun run(world - 1, rows, true, world);
         REQUIRE_EQ(run.rc, RAD_OK);
         const auto& r = run.router;
         REQUIRE(r.gather_ids && r.gather_weights);
         CHECK_EQ(count_op(run.b, "all_gather"), 3);
-        const int padded = std::min(rows, ((std::min(rows, 8192) + 47) / 48) * 8) * 6;
+        /* One block of `pitch` rows a rank, each row top_k words; pitch is the rank's share
+         * rounded up to a whole 8-row run, so the blocks cover every row. */
+        const int pitch = std::min(rows, ((std::min(rows, 8192) + 8 * world - 1) / (8 * world)) * 8);
+        const int padded = pitch * world;
         CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[0], padded);
+        CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[1], 6);
         CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[0], padded);
+        CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[1], 6);
         CHECK_EQ(run.b.bufs[r.row_ids - 1].d.dtype, RAD_I32);
         CHECK_EQ(run.b.bufs[r.row_weights - 1].d.dtype, RAD_F32);
         for (const auto op : { r.gather_ids, r.gather_weights }) {
             const auto* p = param(run.b.op_of(op), "numel");
             REQUIRE(p);
-            CHECK_EQ(p->ihi, padded);
+            CHECK_EQ(p->ihi, pitch * 6);
+            const auto* wp = param(run.b.op_of(op), "world_size");
+            REQUIRE(wp);
+            CHECK_EQ(wp->ival, (int64_t)world);
         }
     }
     CHECK(!RouteRun(0, 8192, false).router.gather_ids);
-    CHECK(!RouteRun(0, 8192, true, 4).router.gather_ids);
+    CHECK(!RouteRun(0, 8192, true, 1).router.gather_ids);      /* nothing to join with */
+    CHECK(!RouteRun(0, 8192, true, 5).router.gather_ids);      /* 384 columns do not split over 5 */
     CHECK(!RouteRun(0, 8192, true, 6, false).router.gather_ids);
 }
 
 TEST(ds41_tp6_router_joins_only_selected_rows_in_rank_order) {
     using rad::arch::GlmRouter;
-    for (int n = 1024; n <= 8192; ++n) {
-        const auto pitch = GlmRouter::row_pitch(n);
-        REQUIRE(pitch % 8 == 0 && pitch * 6 >= n && n - 5 * pitch >= 64);
-    }
+    for (const int world : { 4, 6 })
+        for (int n = 1024; n <= 8192; ++n) {
+            const auto pitch = GlmRouter::row_pitch(n, world);
+            REQUIRE(pitch % 8 == 0 && pitch * world >= n && n - (world - 1) * pitch >= 64);
+        }
+    for (const int world : { 4, 6 })
     for (int n : { 1024, 1025, 1041, 1201, 2632, 3915, 7528, 7639, 8160, 8192 }) {
-        const auto pitch = GlmRouter::row_pitch(n);
+        const auto pitch = GlmRouter::row_pitch(n, world);
         int64_t next = 0;
-        for (int rank = 0; rank < 6; ++rank) {
-            RouteRun run(rank, 8192);
+        for (int rank = 0; rank < world; ++rank) {
+            RouteRun run(rank, 8192, true, world);
             REQUIRE_EQ(run.rc, RAD_OK);
             run.batch.n_tok = n;
             const auto& r = run.router;
@@ -1700,8 +1714,10 @@ TEST(ds41_tp6_router_joins_only_selected_rows_in_rank_order) {
             CHECK_EQ(issued[i + 3].op, r.copy_ids);
             CHECK_EQ(issued[i + 4].op, r.copy_weights);
             for (int j : { 1, 2 }) {
+                /* Every rank contributes pitch rows of top_k words and reads back the whole
+                 * world * pitch joined buffer, then copies the n rows it is a stand-in for. */
                 CHECK_EQ(issued[i + j].n, pitch * 6);
-                CHECK_EQ(issued[i + j].opd[1].rows, pitch * 6);
+                CHECK_EQ(issued[i + j].opd[1].rows, pitch * world);
                 CHECK_EQ(issued[i + j + 2].n, n);
                 CHECK_EQ(issued[i + j + 2].opd[0].rows, n);
                 CHECK_EQ(issued[i + j + 2].opd[1].handle, issued[i + j].opd[0].handle);
