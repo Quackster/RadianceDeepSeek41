@@ -1688,6 +1688,10 @@ int Engine::prepare_release(const RadBatch* b) {
 
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
+    static std::atomic<bool> early_entry_logged{false};
+    if (cfg_.expert_early_promote && !early_entry_logged.exchange(true))
+        RAD_INFO("early-promote: issue_ahead pipelining=%d serial=%d block=%d spec=%d",
+                 (int)pipelining_, (int)serial_drafting(), (int)block_drafting(), cfg_.n_spec);
     if (!pipelining_) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
@@ -1704,6 +1708,10 @@ int Engine::issue_ahead(const RadBatch** out) {
     }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
+    static std::atomic<bool> early_ahead_logged{false};
+    if (cfg_.expert_early_promote && !early_ahead_logged.exchange(true))
+        RAD_INFO("early-promote: first ahead batch phase=%d seq=%d rows=%d out=%d draft=%d spec=%d",
+                 (int)nb->phase, nb->n_seq, nb->n_tok, nb->n_out, nb->draft_pass, nb->n_spec);
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
@@ -1719,6 +1727,19 @@ int Engine::issue_ahead(const RadBatch** out) {
                                        rank->heat.enabled(), rank->mover.dma_active());
         });
     if (early) RAD_TRY(rad_event_sync(step_end_));
+    static std::atomic<bool> early_promote_logged{false};
+    if (early && !early_promote_logged.exchange(true))
+        RAD_INFO("early-promote: engaged at tp=%d (step=%d, decode rows=%d); placement tick moved "
+                 "ahead of the model release", cfg_.tp, nb->step, nb->n_tok);
+    static std::atomic<bool> early_eligible_logged{false};
+    if (cfg_.expert_early_promote && EarlyTiering::eligible(*nb, cfg_.tp) &&
+        !early_eligible_logged.exchange(true)) {
+        const Rank& r = *ranks_.front();
+        RAD_INFO("early-promote: first eligible batch step=%d rows=%d out=%d draft=%d; "
+                 "ready trunk=%d routes=%d heat=%d dma=%d", nb->step, nb->n_tok, nb->n_out,
+                 nb->draft_pass, r.plan.adapt_trunk_layers, r.ctx.n_route_layers(),
+                 (int)r.heat.enabled(), (int)r.mover.dma_active());
+    }
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
@@ -2073,6 +2094,10 @@ int Engine::step_loop() {
             step_watch.progress();
         }
         const bool tp_shared = tp_gate_contended(tp_cards);
+        static std::atomic<bool> early_shared_logged{false};
+        if (cfg_.expert_early_promote && !early_shared_logged.exchange(true))
+            RAD_INFO("early-promote: step loop tp_shared=%d pipelining=%d", (int)tp_shared,
+                     (int)pipelining_);
 
         gpu_work_pending = true;
         if (!issued) {

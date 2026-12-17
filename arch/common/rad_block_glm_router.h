@@ -6,6 +6,7 @@
 #define RAD_BLOCK_GLM_ROUTER_H
 #include "rad_glm_tp.h"
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace rad {
@@ -94,6 +95,14 @@ struct GlmRouter {
         gather_weights = gather(w.weights, row_weights);
         copy_ids = cast_op(b, n, c.top_k, "i32", "i32", row_ids, w.ids);
         copy_weights = cast_op(b, n, c.top_k, "f32", "f32", row_weights, w.weights);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "radiance: glm_router: row-split prefill routing declared "
+                         "(world=%d, cols/rank=%lld, rows<=%lld)\n",
+                         (int)g.world, (long long)split.cols, (long long)n);
+        }
         return zero_ids && zero_weights && gather_ids && gather_weights && copy_ids && copy_weights
                    ? RAD_OK : RAD_E_INVAL;
     }

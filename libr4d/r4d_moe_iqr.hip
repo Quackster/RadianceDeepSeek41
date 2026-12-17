@@ -1138,6 +1138,15 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                 }();
                 g.mode |= option;
                 if (option & kCompactRuns) g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
+                if (option) {
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true))
+                        std::fprintf(stderr,
+                                     "[r4d] DS41 short runs engaged: N=%lld K=%lld parts=%lld "
+                                     "experts=%lld top_k=%lld routed_rows=%lld mode=%u\n",
+                                     (long long)N, (long long)K, (long long)parts,
+                                     (long long)n_expert, (long long)top_k, (long long)T, option);
+                }
             }
             /* The band's one launch has a chained form; the run map's two launches stay plain. */
             g.chain = r4d_geti_or(a, "chain", 0) != 0;
@@ -1167,6 +1176,15 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
         const uint32_t auto_pt = (!low && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
+        if (low && g.packed && low_pack_enabled()) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr,
+                             "[r4d] DS41 packed IQR map engaged: N=%lld K=%lld parts=%lld "
+                             "experts=%lld top_k=%lld routed_rows=%lld tiles=%u\n",
+                             (long long)N, (long long)K, (long long)parts,
+                             (long long)n_expert, (long long)top_k, (long long)T, g.pack_tiles);
+        }
         int rc;
         if (g.packed) {
             cap = capp;
