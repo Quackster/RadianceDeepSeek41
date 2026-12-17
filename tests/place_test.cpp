@@ -903,61 +903,86 @@ TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
     CHECK_EQ(fallback.adapt_trunk_layers, 0);
 }
 
-/* The same policy on four ranks: 96 trunk experts and 32 draft experts a rank, the deal
- * expert_labels makes when the rate groups divide the world (35/55/10 of 96, 1/4 of the drafter's
- * 128 in whole pairs). The history is the same; the caps are the six-card pilot's scaled by the
- * traffic this window sees -- 96/64 of them on the trunk, 32/20 on the drafter. */
+/* The same policy at two, four and six ranks. What changes with the width is the window a rank
+ * owns and the routed traffic that comes with it: the caps are the six-card pilot's 9/18/8/3
+ * (measured at 64 trunk and 20 draft experts a rank) scaled by held over measured-held, so the
+ * history is identical everywhere and only the spare slots grow. Two ranks is the shape a
+ * two-way 32 GiB box serves; six is where the pilot's numbers came from. */
 TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
-    const int per = 96, per_draft = 32;
+    struct Shape {
+        int world, per, per_draft;
+        int64_t units[4], cap[4];
+    };
+    const int64_t units6[4] = {896, 1408, 256, 60}, cap6[4] = {9, 18, 8, 3};
+    const int64_t units4[4] = {1344, 2112, 384, 96}, cap4[4] = {14, 27, 12, 5};
+    const int64_t units2[4] = {2688, 4224, 768, 192}, cap2[4] = {27, 32, 24, 10};
+    const Shape shapes[] = {
+        { 6, 64, 20, { units6[0], units6[1], units6[2], units6[3] }, { cap6[0], cap6[1], cap6[2], cap6[3] } },
+        { 4, 96, 32, { units4[0], units4[1], units4[2], units4[3] }, { cap4[0], cap4[1], cap4[2], cap4[3] } },
+        /* Two ranks hold 192 of the 384 experts a layer: the medium class's share would want 54
+         * spare slots, and the default RAD_PLACE_SHADOW_SLOTS is 32 -- a wide window may lower a
+         * cap, never raise it above what the placement reserves by default. */
+        { 2, 192, 64, { units2[0], units2[1], units2[2], units2[3] }, { cap2[0], cap2[1], cap2[2], cap2[3] } },
+    };
+    const double weight[] = {0.5, 1.0, 1.5, 1.0};
+    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
+    for (const Shape& s : shapes) {
+        Fixture f;
+        f.prog.meta.n_layers = 40;
+        f.prog.meta.n_expert = 384;
+        f.prog.meta.n_expert_used = 6;
+        f.prog.ctx.world_size = s.world;
+        /* (l * per + e) runs through the whole model's trunk rows once, so each residue of 20
+         * lands on 40 * per / 20 of them: the 35/55/10 deal in small aligned units. */
+        for (int l = 0; l < 43; ++l) {
+            std::vector<rad_weight> layer;
+            for (int e = 0; e < (l < 40 ? s.per : s.per_draft); ++e) {
+                const int q = (l * s.per + e) % 20;
+                const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
+                layer.push_back(f.weight(fmt("blk.%d.w%d.ffn_gate_exps.%d.weight", l, s.per, e),
+                                         rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+            }
+            f.op("moe_gemm", layer, false);
+        }
+        Config cfg = make_config("expert_tiered", 12, 256);
+        cfg.copyless_residents = true;
+        cfg.expert_fast_adapt = true;
+        Plan after;
+        REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, s.world), RAD_OK);
+        CHECK_EQ(after.adapt_trunk_layers, 40);
+        CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
+        REQUIRE_EQ(after.classes.size(), (size_t)4);
+        for (const SlabClass& sc : after.classes) {
+            const size_t i = (size_t)sc.stride / 4096 - 1;
+            REQUIRE(i < 4);
+            CHECK_EQ(sc.loan_weight, weight[i]);
+            CHECK_EQ(sc.n_units, s.units[i]);
+            CHECK_EQ(sc.n_shadow, s.cap[i]);
+        }
+        HeatEngine h;
+        CHECK_OK(h.init(after, HeatParams{}));
+        CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
+        CHECK_EQ(h.heat(after.unit_of_weight[40 * s.per + 2]), 4.5f);
+    }
+
+    /* A window that does not start at the bottom of the numbering -- a custom split's slice of it
+     * -- is not the coverage the caps were priced on, and the same plan leaves the policy off. */
     Fixture f;
+    const int per = 96, per_draft = 32;
     f.prog.meta.n_layers = 40;
     f.prog.meta.n_expert = 384;
     f.prog.meta.n_expert_used = 6;
     f.prog.ctx.world_size = 4;
-    /* (l * per + e) runs through the whole model's trunk rows once, so each residue of 20 lands on
-     * exactly 3840/20 = 192 of them: the 35/55/10 split in small aligned units. */
-    const auto build = [&](int id_base) {
-        for (int l = 0; l < 43; ++l) {
-            std::vector<rad_weight> layer;
-            for (int e = 0; e < (l < 40 ? per : per_draft); ++e) {
-                const int q = (l * per + e) % 20;
-                const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
-                layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, id_base + e),
-                                         rate * 4096, RAD_ACCESS_CONDITIONAL, l, id_base + e));
-            }
-            f.op("moe_gemm", layer, false);
-        }
-    };
-    build(0);
-    Config cfg = make_config("expert_tiered", 12, 64);
+    for (int l = 0; l < 43; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 64; e < 64 + (l < 40 ? per : per_draft); ++e)
+            layer.push_back(f.weight(fmt("blk.%d.sparse.ffn_gate_exps.%d.weight", l, e),
+                                     8192, RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 12, 256);
     cfg.copyless_residents = true;
     cfg.expert_fast_adapt = true;
-    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
-    Plan after;
-    REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, 4), RAD_OK);
-    CHECK_EQ(after.adapt_trunk_layers, 40);
-    CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
-    const double weight[] = {0.5, 1.0, 1.5, 1.0};
-    const int64_t cap[] = {14, 27, 12, 5};
-    const int64_t units[] = {1344, 2112, 384, 96};
-    REQUIRE_EQ(after.classes.size(), (size_t)4);
-    for (const SlabClass& sc : after.classes) {
-        const size_t i = (size_t)sc.stride / 4096 - 1;
-        REQUIRE(i < 4);
-        CHECK_EQ(sc.loan_weight, weight[i]);
-        CHECK_EQ(sc.n_units, units[i]);
-        CHECK_EQ(sc.n_shadow, cap[i]);
-    }
-    HeatEngine h;
-    CHECK_OK(h.init(after, HeatParams{}));
-    CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
-    CHECK_EQ(h.heat(after.unit_of_weight[40 * per + 2]), 4.5f);
-
-    /* A window that does not start at the bottom of the numbering -- a custom split's slice of it
-     * -- is not the coverage the caps were priced on, and the same plan leaves the policy off. */
-    f.prog.weights.resize(1);
-    f.prog.ops.clear();
-    build(64);
     Plan off;
     REQUIRE_EQ(run_plan(f.prog, cfg, &off, profile, 2, 3, 4), RAD_OK);
     CHECK_EQ(off.adapt_trunk_layers, 0);
