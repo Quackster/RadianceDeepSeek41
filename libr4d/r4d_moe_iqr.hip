@@ -840,9 +840,9 @@ constexpr uint32_t kTwoTileMinRows = 24, kTwoTileMaxRows = 256;
  * 640 rows 642 -> 522. */
 constexpr uint32_t kOneWaveMinRows = 20;
 
-/* The forms built: the computed trellis under one f32 scale a row at two to six bits. */
+/* The forms built: the computed trellis under one f32 scale a row at one to six bits. */
 #define R4D_MOEIQR_FORMS(X)                                                                       \
-    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
+    X(1, 15) X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
 /* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
  * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */

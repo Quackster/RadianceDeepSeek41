@@ -39964,6 +39964,9 @@ static void device_phase(const Plugin& pl) {
         if (sel("moe_gemm_iqr")) {
             if (!g_case) std::printf("\nthe grouped MoE GEMM over IQR experts, against the dense IQR GEMM\n");
             for (const MoeIqrShape& sh : st_moe_iqr_base_shapes()) moe_iqr_case(pl, sh);
+            /* One-bit computed trellis on r4d. The row scales and run span the gate and up parts. */
+            moe_iqr_case(pl, { "decode gate/up", 1, 15, 512, 8, 6, 3, 1024, 1024, 1280, 1280, 2, false, 2 });
+            moe_iqr_case(pl, { "prefill down", 1, 15, 512, 8, 6, 97, 1024, 1024, 512, 512, 1, true, 7 });
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
             moe_iqr_pack_case(pl, 4096, false);
