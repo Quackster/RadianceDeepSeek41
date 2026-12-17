@@ -370,6 +370,61 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+namespace {
+struct Ds41Option {
+    const char* name;
+    bool set = std::getenv(name) != nullptr;
+    std::string old = set ? std::getenv(name) : "";
+    Ds41Option(const char* key, const char* value) : name(key) { setenv(name, value, 1); }
+    ~Ds41Option() { if (set) setenv(name, old.c_str(), 1); else unsetenv(name); }
+};
+}  /* namespace */
+
+TEST(ds41_trunk_order_checks_every_layer_and_rejects_malformed_files) {
+    radtest::TempDir dir("ds41_order");
+    REQUIRE(dir.ok());
+    const std::string path = dir / "order";
+    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", "1");
+    Ds41Option order("RADIANCE_DS41_EXPERT_ORDER", path.c_str());
+    const auto ctx = ds41_ctx(RAD_F8E4M3, 0, 6);
+    Ds41Meta dm(2, false, false, 40);
+    dm.meta.n_expert = 384;
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "384";
+        if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+    }
+    std::vector<uint8_t> bytes;
+    std::vector<int32_t> expected;
+    for (int l = 0; l < 40; ++l)
+        for (int e = 0; e < 384; ++e) {
+            const int id = (l + e) % 384;
+            expected.push_back(id);
+            bytes.insert(bytes.end(), { (uint8_t)id, (uint8_t)(id >> 8), 0, 0 });
+        }
+    auto check = [&](int rc) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f);
+        const size_t n = std::fwrite(bytes.data(), 1, bytes.size(), f);
+        REQUIRE_EQ(std::fclose(f), 0);
+        REQUIRE_EQ(n, bytes.size());
+        deepseek41::Model m{};
+        REQUIRE_EQ(deepseek41::read_cfg(m.c, &dm.meta), RAD_OK);
+        CHECK_EQ(deepseek41::geometry(m, &ctx), rc);
+        if (rc == RAD_OK) CHECK(m.trunk_order == expected);
+    };
+    check(RAD_OK);
+    bytes.push_back(0);
+    check(RAD_E_FORMAT);
+    bytes.pop_back();
+    bytes.back() = 1;
+    check(RAD_E_FORMAT);
+    bytes.back() = 0;
+    bytes[bytes.size() - 4] = bytes[bytes.size() - 8];
+    check(RAD_E_FORMAT);
+    bytes.pop_back();
+    check(RAD_E_IO);
+}
+
 TEST(ds41_tp6_packed_cache_declares_separate_row_widths) {
     struct Env {
         const char* key = "RADIANCE_DS41_PACK_KV";
@@ -403,6 +458,19 @@ TEST(ds41_tp6_packed_cache_declares_separate_row_widths) {
     CHECK(count >= 43);
 }
 
+static RadEncoding ds41_trellis(int bits) {
+    RadEncoding e{};
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+    e.plane[t].block[0] = 512;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
 TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
     struct Env {
         const char* key = "RADIANCE_DS41_EXPERT_RATES";
@@ -411,18 +479,6 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
     setenv(env.key, "1", 1);
-    auto trellis = [](int bits) {
-        RadEncoding e{};
-        rad_enc_copy_str(e.scheme, "trellis");
-        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
-        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
-        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
-        e.plane[t].block[0] = 512;
-        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
-        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
-        rad_enc_copy_str(e.transform, "fwht128");
-        return e;
-    };
     for (bool mx : { false, true }) for (int rank = 0; rank < 6; ++rank) {
         Ds41Meta dm(2, false, true);
         dm.meta.n_expert = 72;
@@ -442,7 +498,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         b.encs.emplace_back("ffn_gate_up_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         b.encs.emplace_back("ffn_down_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         for (int i = 0; i < 72; ++i)
-            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", ds41_trellis(1 + i % 3));
         REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
         const auto& m = *deepseek41::models[rank];
         REQUIRE(m.dsp.on);
@@ -467,6 +523,72 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
                 const int id = 12 * rank + 3 * (i % 4) + i / 4;
                 CHECK_EQ(moe.gid(i), id);
             }
+        }
+    }
+}
+
+TEST(ds41_tp6_uneven_draft_shards_preserve_checkpoint_ids_independently_of_trunk) {
+    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", "1");
+    // The 1214 drafter has 128 experts split 22/22/22/22/20/20. Give every
+    // stage its own rates, independently of the 384-expert trunk.
+    auto promoted = [](int stage, int id) {
+        return stage == 1 ? id % 4 >= 2 : stage == 2 && id % 8 >= 6;
+    };
+    for (int rank = 0; rank < 6; ++rank) {
+        Ds41Meta dm(2, false, true, 3, false, 3, 5);
+        dm.meta.n_expert = 384;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "384";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        dm.kp.push_back("deepseek41.dspark.expert_count");
+        dm.vp.push_back("128");
+        ++dm.meta.n_kv;
+        dm.meta.kv_key = dm.kp.data();
+        dm.meta.kv_val = dm.vp.data();
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, 6);
+        c.max_spec = 5;
+        RadBuilder b;
+        b.kv_block = 2;
+        for (int stage = 0; stage < 3; ++stage) {
+            const auto prefix = "blk." + std::to_string(3 + stage) + ".ffn_";
+            for (const char* part : { "gate_up_exps", "down_exps" }) {
+                if (!stage) b.encs.emplace_back(prefix + part, ds41_trellis(2));
+                else for (int i = 0; i < 128; ++i)
+                    b.encs.emplace_back(prefix + part + "." + std::to_string(i) + ".weight",
+                                        ds41_trellis(2 + promoted(stage, i)));
+            }
+        }
+        for (int i = 0; i < 384; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", ds41_trellis(1 + i % 3));
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.dsp.on);
+        REQUIRE_EQ(m.layers[0].expert_order.size(), (size_t)384);
+        const int base = rank < 4 ? rank * 22 : 88 + (rank - 4) * 20;
+        const int count = rank < 4 ? 22 : 20;
+        CHECK_EQ(m.dsp.ne_base, base);
+        CHECK_EQ(m.dsp.ne_rank, count);
+        for (int stage = 0; stage < 3; ++stage) {
+            const auto& layer = m.dsp.st[stage];
+            const auto& moe = layer.moe;
+            if (!stage) {
+                // A uniform two-bit stage retains its original shard order.
+                CHECK(layer.expert_order.empty());
+                for (int i = 0; i < count; ++i) CHECK_EQ(moe.gid(i), base + i);
+                continue;
+            }
+            REQUIRE_EQ(layer.expert_order.size(), (size_t)128);
+            for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
+                REQUIRE(h && h <= b.weights.size());
+                CHECK(b.weights[h - 1].row_order == layer.expert_order);
+            }
+            int local = 0;
+            for (int group = 0; group < 2; ++group)
+                for (int id = base; id < base + count; ++id)
+                    if (promoted(stage, id) == group)
+                        CHECK_EQ(moe.gid(local++), id);
+            CHECK_EQ(local, count);
         }
     }
 }
@@ -753,16 +875,6 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
     }
 }
 
-
-namespace {
-struct Ds41Option {
-    const char* name;
-    bool set = std::getenv(name) != nullptr;
-    std::string old = set ? std::getenv(name) : "";
-    Ds41Option(const char* key, const char* value) : name(key) { setenv(name, value, 1); }
-    ~Ds41Option() { if (set) setenv(name, old.c_str(), 1); else unsetenv(name); }
-};
-}  /* namespace */
 
 TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
     Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
