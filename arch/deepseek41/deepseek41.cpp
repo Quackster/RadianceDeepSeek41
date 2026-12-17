@@ -314,6 +314,7 @@ struct Layer {
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
     rad_op l_rope = 0, l_q = 0, l_st = 0, c_tail = 0;
+    rad_op i_join = 0, i_pad = 0;
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
@@ -444,6 +445,7 @@ struct Model {
     rad_buf qkv_slice = 0, qkv_all = 0;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
+    rad_buf sel_part = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
@@ -1076,7 +1078,19 @@ static int buffers(RadBuilder* b, Model& m) {
     m.iw = bf("index_w", { T, c.ih });
     m.score = decl_b(b, nm.f("index_score"), RAD_F32, { m.irows, m.cmax });
     if (m.kwords > 0) m.keep = decl_b(b, nm.f("index_keep"), RAD_I32, { T, m.kwords });
-    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { T, c.itopk });
+    /* A gather moves up to 2 MiB per rank. Its first aw shards hold the selected
+     * indices in token order. Any further shards are padding from ranks without
+     * attention. A second gather can overwrite that padding. */
+    const char* split = std::getenv("RADIANCE_DS41_SPLIT_INDEX");
+    int64_t extra = 0;
+    if (split && !std::strcmp(split, "1") && g.wire_exact && (g.world == 4 || g.world == 6) &&
+        m.aw == 4 && c.itopk == 512) {
+        const int64_t part = std::min<int64_t>(1024, (T + 3) / 4);
+        m.sel_part = decl_b(b, nm.f("index_sel_part"), RAD_I32, { part, c.itopk });
+        if (!m.sel_part) return RAD_E_INVAL;
+        extra = (g.world - m.aw) * part;
+    }
+    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { T + extra, c.itopk });
     /* Attention-zero ranks never read either table, including in DSpark. */
     if (!m.zero) {
         m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
@@ -1447,7 +1461,23 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                            m.h0, m.pre_f, m.xcol, m.xn);
     }
     if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { m.h0, m.pre_f }, { m.xcol });
+    /* Keep the candidate-producing layer replicated. Its mask is needed
+     * in full on each attention rank by later layers. */
+    const bool distribute = m.sel_part && L.idx && l != c.cand;
+    const auto join_index = [&]() {
+        /* The gather copies opaque 32-bit words using the f32 transport. */
+        L.i_join = op(b, "all_gather",
+                      { RAD_INT("world_size", g.world), RAD_RANGE("numel", 512, 1024 * 512),
+                        RAD_STR("dtype", "f32") }, {}, { m.sel_part }, { m.sel });
+        return L.i_join != 0;
+    };
     if (m.zero) {
+        if (distribute) {
+            L.i_pad = op(b, "fill", { RAD_RANGE("M", 1, 1024), RAD_INT("n", c.itopk),
+                                      RAD_STR("dtype", "i32"), RAD_F64("value", 0.0) },
+                         {}, {}, { m.sel_part });
+            if (!L.i_pad || !join_index()) return RAD_E_INVAL;
+        }
         /* Attention-zero (Geom::attn_world): no heads on this rank. Its caches are declared and
          * bound as on an attention rank, the weightless stores that fix their block sizes declared
          * but never issued, then zeroed (rad_kv_group_zero); the block's output is a fill of zeros
@@ -1646,8 +1676,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.i_topk = op(b, "index_topk", tp, {},
                           uses ? std::initializer_list<rad_buf>{ m.score, m.keep }
                                : std::initializer_list<rad_buf>{ m.score },
-                          { m.sel });
-            if (!L.i_topk) return RAD_E_INVAL;
+                          distribute ? std::initializer_list<rad_buf>{ m.sel, m.sel_part }
+                                     : std::initializer_list<rad_buf>{ m.sel });
+            if (!L.i_topk || (distribute && !join_index())) return RAD_E_INVAL;
         }
 
         /* ---- the sparse attention and the output projection */
@@ -2840,12 +2871,30 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
+        /* Split whole existing score runs only. Every rank makes the same
+         * decision, including the ranks with no attention. Keep the original
+         * run height, row_part and absolute position and candidate offsets. */
+        const int64_t runs = L.idx ? (T + m.irows - 1) / m.irows : 1;
+        const int64_t passes = T > 4096 ? 2 : 1;
+        const bool split = L.i_join && batch->phase == RAD_PHASE_PREFILL && S == 1 &&
+                           T >= 2048 && T <= 8192 && T % runs == 0 &&
+                           runs % (passes * m.aw) == 0 && !batch->n_bidi && !batch->n_mm_rows &&
+                           !batch->lora_slot && !batch->control_vector && !batch->vl_mask;
+        const int64_t part = split ? T / (passes * m.aw) : 0;
+        const auto gather = [&](int64_t start) {
+            RAD_ISSUE_N(x, L.i_join, part * c.itopk, brows(m.sel_part, part),
+                        brow_slice(m.sel, start, part * g.world, c.itopk));
+        };
         col_a();
         if (!late) mix_a();
         if (m.zero) {
             if (L.qkv_gather && qkv_verify(batch)) {
                 RAD_ISSUE_N(x, L.qkv_part, T, brows(m.qkv_slice, T));
                 RAD_ISSUE_N(x, L.qkv_gather, T * 448, brows(m.qkv_slice, T), brows(m.qkv_all, T));
+            }
+            if (split) {
+                RAD_ISSUE_N(x, L.i_pad, part, brows(m.sel_part, part));
+                for (int64_t i = 0; i < passes; ++i) gather(i * part * m.aw);
             }
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
@@ -3004,8 +3053,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 /* Run by run (index_runs()): score R rows into the plane, then select from them
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
-                const int64_t n = (T + m.irows - 1) / m.irows, R = (T + n - 1) / n;
-                for (int64_t p = 0; p * R < T; ++p) {
+                const int64_t R = (T + runs - 1) / runs;
+                const auto score = [&](int64_t p, rad_buf out, int64_t base) {
                     const int64_t r0 = p * R, rows = std::min(R, T - r0);
                     const RadOperand prow = praw(batch->positions + r0, RAD_I32, rows);
                     RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, brows(m.iq, T), brows(m.iw, T),
@@ -3017,7 +3066,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                     bcol_at(m.keep, r0, m.kwords, 0, kw, rows));
                     RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live, rows),
                                 uses ? bcol_at(m.keep, r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
-                                brow_slice(m.sel, r0, rows, c.itopk));
+                                brow_slice(out, r0 - base, rows, c.itopk));
+                };
+                if (!split) {
+                    for (int64_t p = 0; p * R < T; ++p) score(p, m.sel, 0);
+                    return;
+                }
+                for (int64_t i = 0; i < passes; ++i) {
+                    const int64_t start = i * part * m.aw, base = start + g.rank * part;
+                    for (int64_t p = base / R; p < (base + part) / R; ++p)
+                        score(p, m.sel_part, base);
+                    gather(start);
                 }
             };
 
