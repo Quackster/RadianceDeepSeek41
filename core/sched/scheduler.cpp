@@ -1828,13 +1828,17 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             !geo_.window_ckpt && !chat && keep_at <= 0 && checkpoint_pos && *checkpoint_pos < 0 &&
             n_computed == 0 && want == budget && budget == cfg_.max_tok &&
             n_target > budget && n_target < I && budget >= 8192 && budget % (8 * geo_.quantum) == 0 &&
-            stage_rows_ <= budget / 2 && r && !r->media && !r->score && !r->embed &&
+            r && !r->media && !r->score && !r->embed &&
             r->output.empty() && n_target == (int64_t)r->prompt.size() &&
             running_.empty() && waiting_.size() == 1 && plan_.e.empty() && took_.empty() &&
             reqs_[(size_t)waiting_.front()]->req.get() == r) {
             const int64_t rem = (n_target - 1) % budget + 1;
             const int64_t tile = budget / 8;
-            want = std::max(budget / 2, (rem + tile - 1) / tile * tile);
+            // The ring can arm one row above half a step. Check the actual
+            // end chunks so larger splits still qualify on that geometry.
+            const int64_t first = std::max(budget / 2, (rem + tile - 1) / tile * tile);
+            if (first >= stage_rows_ && budget - first + rem >= stage_rows_)
+                want = first;
         }
         /* And one where the request asked (Request::checkpoint_at), on its quantum: the end of a
          * prefix other requests are about to start from. The history's end is kept beside it,
