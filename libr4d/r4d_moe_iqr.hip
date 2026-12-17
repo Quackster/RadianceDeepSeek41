@@ -43,6 +43,7 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_iqr.h"
 #include "r4d_iqr_dec.h"
+#include "r4d_moe_iqr_shape.h"
 #include "r4d_moe_sort.h"
 
 #include <algorithm>
@@ -1023,9 +1024,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             Wsc[q]->stride[0] != 0 || Wc[q]->shape[0] < cnt || Wsc[q]->shape[0] < cnt ||
             (cnt > 0 && (!Wc[q]->data || !Wsc[q]->data)))
             return R4D_NO(RAD_E_SHAPE);
-        /* A part of a class is whole 16-row tiles and whole trellis runs; K whole 128s and whole
-         * activation scale groups. */
-        if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
+        if (Kc[q] % a_group || !moe_parts_fit(Nc[q], Kc[q], parts, run, n_expert, top_k))
             return R4D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;
