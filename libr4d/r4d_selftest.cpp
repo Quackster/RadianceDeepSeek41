@@ -8461,7 +8461,7 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int bit
                             low ? (down ? 5120 : 4608) : (down ? 2560 : 512) };
     const int64_t Kc[2] = { low ? (down ? 2304 : 5120) : (down ? 384 : 2560),
                             low ? (down ? 2304 : 5120) : (down ? 256 : 2560) };
-    const int64_t parts = down ? 1 : 2, run = low ? 512 : (down ? 256 : 128);
+    const int64_t parts = down ? 1 : 2, run = low ? (down ? 1024 : 512) : (down ? 256 : 128);
     const int64_t N = std::max(Nc[0], Nc[1]), K = std::max(Kc[0], Kc[1]), nkb = K / 128;
     std::vector<RadParam> lp = { PI("N", Nc[0]), PI("K", Kc[0]), PI("N_odd", Nc[1]),
         PI("K_odd", Kc[1]), PI("group", 128), PS("dtype", "i8a8h"), PI("parts", parts) };
@@ -39984,7 +39984,10 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_case(pl, { "decode gate/up", 1, 15, 512, 6, 6, 3, 4608, 4608, 5120, 5120, 2, false, 2 });
             moe_iqr_case(pl, { "prefill down", 1, 15, 512, 8, 6, 97, 1024, 1024, 512, 512, 1, true, 7 });
             /* The compact decode grid can loop past four runs and spans a dropped final tile. */
-            moe_iqr_case(pl, { "verify down", 2, 15, 512, 16, 6, 6, 5120, 5120, 2304, 2304, 1, true, 4 });
+            moe_iqr_case(pl, { "verify down", 2, 15, 1024, 16, 6, 6, 5120, 5120, 2304, 2304, 1, true, 4 });
+            /* DSpark shares the continuous gate/up and has five 1024-row runs down. */
+            moe_iqr_case(pl, { "draft gate/up", 2, 15, 512, 4, 3, 2, 4608, 4608, 5120, 5120, 2, false, 1 });
+            moe_iqr_case(pl, { "draft down", 3, 16, 1024, 4, 3, 2, 5120, 5120, 2304, 2304, 1, true, 1 });
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
             moe_iqr_pack_case(pl, 4096, false);

@@ -279,6 +279,12 @@ TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
     CHECK(moe_parts_fit(4608, 5120, 2, 512, 24, 6));
     CHECK(moe_parts_fit(4608, 5120, 2, 512, 384, 6));
     CHECK(!moe_parts_fit(4608, 5120, 2, 512, 385, 6));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 22, 3));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 128, 3));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 129, 3));
+    CHECK(moe_parts_fit(5120, 2304, 1, 1024, 22, 3));
+    CHECK(moe_parts_fit(5120, 2304, 1, 1024, 36, 6));
+    CHECK(!moe_parts_fit(5120, 2304, 1, 2048, 22, 3));
     CHECK(!moe_parts_fit(4608, 5120, 2, 512, 24, 4));
     CHECK(!moe_parts_fit(4608, 5120, 2, 1024, 24, 6));
     CHECK(!moe_parts_fit(4608, 2048, 2, 512, 24, 6));
@@ -286,6 +292,9 @@ TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
     CHECK(moe_parts_fit(4096, 2048, 2, 512, 512, 8));
     /* Nine full runs, including the fifth whose middle is the part boundary. */
     check_form({ kTrellisMad, 1, 1, 15, true, 512 }, 4608, 5120);
+    check_form({ kTrellisMad, 2, 1, 15, true, 512 }, 4608, 5120);
+    check_form({ kTrellisMad, 2, 1, 15, true, 1024 }, 5120, 2304);
+    check_form({ kTrellisMad, 3, 1, 16, true, 1024 }, 5120, 2304);
 }
 
 TEST(iqr_moe_low_rate_packed_map_scope) {

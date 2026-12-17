@@ -11,7 +11,9 @@ constexpr bool moe_parts_fit(long long n, long long k, long long parts, long lon
                              long long experts, long long top_k) {
     if (parts <= 0 || parts > 255 || n <= 0 || run <= 0 || n % (16 * parts)) return false;
     if ((n / parts) % run == 0) return true;
-    return parts == 2 && n == 4608 && k == 5120 && run == 512 && experts <= 384 && top_k == 6;
+    const bool main = top_k == 6 && experts <= 384;
+    const bool draft = top_k == 3 && experts <= 128;
+    return parts == 2 && n == 4608 && k == 5120 && run == 512 && (main || draft);
 }
 
 /* The low-rate packed map shares one weight decode across eight 16-row tiles.

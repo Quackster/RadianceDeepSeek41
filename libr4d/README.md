@@ -121,7 +121,9 @@ diverge by about 1 ULP.
 The routed and dense IQR kernels support one-bit computed trellises with
 15 state bits, one FP32 scale per row and an FP32 factor per 128 columns.
 DeepSeek's combined 4608 × 5120 gate and up weight has nine 512-row runs.
-The output split at row 2304 preserves the trellis state across the midpoint.
+The output split at row 2304 preserves the trellis state across the midpoint
+for the main model (top six, up to 384 experts) and DSpark (top three,
+up to 128 experts). The 5120 × 2304 down weights have five 1024-row runs.
 
 Two independent opt-ins select different grids at top six with up to 64
 local experts. They apply to that gate and up projection and the 5120 × 2304
