@@ -845,10 +845,17 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(1, 15) X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
-/* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
- * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */
+/* The 3- to 6-bit 2^16-state forms and the optional 1/2-bit DeepSeek cohorts. */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
-    return L == 16u && bits >= 3u && bits <= 6u;
+    return (L == 16u && bits >= 3u && bits <= 6u) || low_pack_form(bits, L);
+}
+
+static bool low_pack_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("RADIANCE_DS41_PACKED");
+        return v && !std::strcmp(v, "1");
+    }();
+    return enabled;
 }
 
 struct Launch {
@@ -938,8 +945,9 @@ int launch_form(const Launch& g, RadStream stream) {
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,      \
                           g.N / ((g.mode >> 8) & 0xffu), g.n_expert, g.inv_k, g.x_ld, g.xs_ld,    \
                           g.y_ld, g.mode, g.run_tiles, g.inv_ft)
-            if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
-            else                     R4D_MOEIQR_PK(kPackTiles);
+            if constexpr (low_pack_form(F::B, F::L)) R4D_MOEIQR_PK(kPackTiles);
+            else if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
+            else                          R4D_MOEIQR_PK(kPackTiles);
 #undef R4D_MOEIQR_PK
         }
     } else if (g.map && g.dec_map) {
@@ -1108,22 +1116,24 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap))
             return R4D_NO(RAD_E_SCRATCH);
         g.map = (uint32_t*)a->scratch;
-        /* The packed map: the forms built with it (3- to 6-bit 2^16-state ones, see
-         * pack_map_form), from kPackMinRowsPerExpert rows an expert or as pinned, where the rows'
-         * 32-bit offsets reach all of the activation and the scratch holds its entries (an expert
-         * at most one per 128 rows begun and one for its dot remainder, and the tail). */
+        /* All packed forms require 32-bit activation offsets and sufficient map scratch.
+         * Low rates use eight tiles only, enabled for the large DeepSeek projections or
+         * explicitly pinned for the byte-for-byte selftest. */
         const uint32_t pin = map_tiles_pin();
         /* A split takes the packed map whatever the rows: its entries carry their row counts, and
          * its bytes are the run map's. */
         const bool split_on = split && split->data && split->dtype == RAD_I32;
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
-        g.packed = pack_map_form(fm.bits, fm.L) &&
+        const bool low = low_pack_form(fm.bits, fm.L);
+        const bool eligible = !low || pin == kPackTiles ||
+            (low_pack_shape(N, K, parts, n_expert, top_k, T) && low_pack_enabled());
+        g.packed = pack_map_form(fm.bits, fm.L) && eligible &&
                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = (K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        const uint32_t auto_pt = (!low && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         int rc;
         if (g.packed) {

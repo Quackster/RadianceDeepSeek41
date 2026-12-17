@@ -287,6 +287,23 @@ TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
     check_form({ kTrellisMad, 1, 1, 15, true, 512 }, 4608, 5120);
 }
 
+TEST(iqr_moe_low_rate_packed_map_scope) {
+    using r4d_iqr::low_pack_form;
+    using r4d_iqr::low_pack_shape;
+    CHECK(low_pack_form(1, 15));
+    CHECK(low_pack_form(2, 15));
+    CHECK(low_pack_form(2, 16));
+    CHECK(!low_pack_form(1, 16));
+    CHECK(!low_pack_form(3, 16));
+    CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
+    CHECK(low_pack_shape(5120, 2304, 1, 36, 6, 6 * 8192));
+    CHECK(!low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096 - 1));
+    CHECK(!low_pack_shape(4608, 5120, 2, 65, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 1, 24, 6, 6 * 4096));
+    CHECK(!low_pack_shape(5120, 2304, 1, 36, 4, 6 * 8192));
+    CHECK(!low_pack_shape(5120, 2560, 1, 36, 6, 6 * 8192));
+}
+
 /* The trellis tile at every CPU level this host has: each level's vector unpack, transpose and
  * pack against the same reference. */
 TEST(iqr_relayout_trellis_matches_at_every_cpu_level) {
