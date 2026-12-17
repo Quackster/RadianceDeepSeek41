@@ -903,26 +903,34 @@ TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
     CHECK_EQ(fallback.adapt_trunk_layers, 0);
 }
 
-/* The same policy at two, four and six ranks. What changes with the width is the window a rank
- * owns and the routed traffic that comes with it: the caps are the six-card pilot's 9/18/8/3
- * (measured at 64 trunk and 20 draft experts a rank) scaled by held over measured-held, so the
- * history is identical everywhere and only the spare slots grow. Two ranks is the shape a
- * two-way 32 GiB box serves; six is where the pilot's numbers came from. */
+/* The same policy at two, four and six ranks, and on a rank whose rates were not dealt evenly.
+ * Each rate class is priced on its own unit count against the count the pilot measured it at
+ * (9 slots per 896 narrow, 18 per 1408 medium, 8 per 256 wide, 3 per 60 draft), so the history is
+ * identical everywhere and only the spare slots move with how many experts of a class this rank
+ * holds. Two ranks is the shape a two-way 32 GiB box serves; six is where the pilot's numbers came
+ * from. */
 TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
     struct Shape {
-        int world, per, per_draft;
+        int world, per, per_draft, mix;
         int64_t units[4], cap[4];
     };
     const int64_t units6[4] = {896, 1408, 256, 60}, cap6[4] = {9, 18, 8, 3};
     const int64_t units4[4] = {1344, 2112, 384, 96}, cap4[4] = {14, 27, 12, 5};
     const int64_t units2[4] = {2688, 4224, 768, 192}, cap2[4] = {27, 32, 24, 10};
+    /* A rank whose window the rates did not deal evenly: 48 narrow, 32 medium and 16 wide of 96,
+     * interleaved by id so each rate still gets residents. The pilot's container was 35/55/10 and
+     * the published 1214 file is 144/204/36 a layer, which fails the even-deal rule at four ranks
+     * (204 is not a multiple of 8), so a real four-rank serve prices some other mix. Each class is
+     * priced on its own count, so the mix moves the numbers and nothing else. */
+    const int64_t unitssk[4] = {1920, 1280, 640, 96}, capsk[4] = {19, 16, 20, 5};
     const Shape shapes[] = {
-        { 6, 64, 20, { units6[0], units6[1], units6[2], units6[3] }, { cap6[0], cap6[1], cap6[2], cap6[3] } },
-        { 4, 96, 32, { units4[0], units4[1], units4[2], units4[3] }, { cap4[0], cap4[1], cap4[2], cap4[3] } },
+        { 6, 64, 20, 0, { units6[0], units6[1], units6[2], units6[3] }, { cap6[0], cap6[1], cap6[2], cap6[3] } },
+        { 4, 96, 32, 0, { units4[0], units4[1], units4[2], units4[3] }, { cap4[0], cap4[1], cap4[2], cap4[3] } },
         /* Two ranks hold 192 of the 384 experts a layer: the medium class's share would want 54
          * spare slots, and the default RAD_PLACE_SHADOW_SLOTS is 32 -- a wide window may lower a
          * cap, never raise it above what the placement reserves by default. */
-        { 2, 192, 64, { units2[0], units2[1], units2[2], units2[3] }, { cap2[0], cap2[1], cap2[2], cap2[3] } },
+        { 2, 192, 64, 0, { units2[0], units2[1], units2[2], units2[3] }, { cap2[0], cap2[1], cap2[2], cap2[3] } },
+        { 4, 96, 32, 1, { unitssk[0], unitssk[1], unitssk[2], unitssk[3] }, { capsk[0], capsk[1], capsk[2], capsk[3] } },
     };
     const double weight[] = {0.5, 1.0, 1.5, 1.0};
     const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
@@ -932,19 +940,23 @@ TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
         f.prog.meta.n_expert = 384;
         f.prog.meta.n_expert_used = 6;
         f.prog.ctx.world_size = s.world;
-        /* (l * per + e) runs through the whole model's trunk rows once, so each residue of 20
-         * lands on 40 * per / 20 of them: the 35/55/10 deal in small aligned units. */
+        /* mix 0: (l * per + e) runs through the whole model's trunk rows once, so each residue of
+         * 20 lands on 40 * per / 20 of them -- the 35/55/10 deal in small aligned units. */
         for (int l = 0; l < 43; ++l) {
             std::vector<rad_weight> layer;
             for (int e = 0; e < (l < 40 ? s.per : s.per_draft); ++e) {
                 const int q = (l * s.per + e) % 20;
-                const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
-                layer.push_back(f.weight(fmt("blk.%d.w%d.ffn_gate_exps.%d.weight", l, s.per, e),
+                const int rate = l >= 40 ? 4
+                               : s.mix ? (e % 6 == 5 ? 3 : e % 2 == 0 ? 1 : 2)
+                                       : (q < 2 ? 3 : q < 13 ? 2 : 1);
+                layer.push_back(f.weight(fmt("blk.%d.w%d.%d.ffn_gate_exps.%d.weight", l, s.per, s.mix, e),
                                          rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
             }
             f.op("moe_gemm", layer, false);
         }
-        Config cfg = make_config("expert_tiered", 12, 256);
+        /* The widest shape holds 58 MiB of expert units, so the pool has to be bigger than the
+         * 64 MiB the neighbouring fixtures use; keep it as small as that allows. */
+        Config cfg = make_config("expert_tiered", 12, 96);
         cfg.copyless_residents = true;
         cfg.expert_fast_adapt = true;
         Plan after;
@@ -980,7 +992,7 @@ TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
                                      8192, RAD_ACCESS_CONDITIONAL, l, e));
         f.op("moe_gemm", layer, false);
     }
-    Config cfg = make_config("expert_tiered", 12, 256);
+    Config cfg = make_config("expert_tiered", 12, 96);
     cfg.copyless_residents = true;
     cfg.expert_fast_adapt = true;
     Plan off;

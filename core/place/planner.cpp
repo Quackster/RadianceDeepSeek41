@@ -741,7 +741,6 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
 
     std::vector<int> local((size_t)m.n_layers, 0);
     std::set<int32_t> trunk, draft;
-    std::set<int32_t> draft_layers;
     int32_t top_id = -1;
     for (const MoveUnit& u : p->units) {
         if (u.expert < 0 || u.preplaced()) continue;
@@ -752,7 +751,6 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
             trunk.insert(u.slab_class);
         } else {
             draft.insert(u.slab_class);
-            draft_layers.insert(u.layer);
         }
     }
     /* A unit is a whole expert and `u.expert` is this rank's own index for it (engine_bringup
@@ -766,14 +764,17 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
     RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
              "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
 
-    /* Extra space for the larger, more frequently used experts in a three-rate model.
-     * These shadow caps are for the 35/55/10 percent split with a separate draft class.
-     * Their observed p95 counts of busy slots were 7/14/4/0, on a rank holding 64 of the trunk's
-     * 384 experts and 20 of the drafter's 128. A replicated router keeps the picks that land in
-     * its own window, so the slots a rank needs are proportional to the experts it holds: each
-     * measured cap is scaled by this rank's count over the count it was measured at, rounded to
-     * the nearest slot and never raised above the default. Keep the usual allocation for other
-     * splits. No dependency on the byte stride, declaration order or expert ids. */
+    /* Extra space for the larger, more frequently used experts in a three-rate model. The pilot
+     * measured p95 counts of busy slots at 7/14/4/0 on a rank whose 40 layers held 896 narrow,
+     * 1408 medium and 256 wide experts and whose drafter held 60, with the caps set a slot or more
+     * above those. What transfers from that shape is not its proportions but its per-expert rate:
+     * a class needs spare slots in proportion to how many of its experts this rank holds, and the
+     * hotness per expert is what the pilot measured (7/896, 14/1408, 4/256, 3/60 -- the cheap
+     * cohort holds the colder experts, so a wide expert is worth about twice a narrow one). Each
+     * cap is therefore that class's own unit count over the count it was measured at, rounded to
+     * the nearest slot and never raised above the default. No dependency on the byte stride, the
+     * declaration order or the expert ids, and no assumption about how the ranks deal the rates:
+     * the published 1214 file is 144/204/36 a layer, not the 35/55/10 the pilot's container had. */
     if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
     std::vector<int32_t> cls(trunk.begin(), trunk.end());
     std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
@@ -783,29 +784,23 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
     auto& medium = p->classes[(size_t)cls[1]];
     auto& wide = p->classes[(size_t)cls[2]];
     const auto& head = p->classes[(size_t)*draft.begin()];
-    const int64_t total = per * m.n_layers;
-    if (narrow.n_units * 20 != total * 7 || medium.n_units * 20 != total * 11 ||
-        wide.n_units * 10 != total || draft_layers.empty() ||
-        head.n_units % (int64_t)draft_layers.size())
-        return;
-    const int64_t per_draft = head.n_units / (int64_t)draft_layers.size();
-    if (per_draft < 2 || per_draft % 2) return;
-    auto cap = [](int64_t measured, int64_t held, int64_t measured_held) {
-        return std::min<int64_t>((2 * measured * held + measured_held) / (2 * measured_held),
+    auto cap = [](int64_t measured, int64_t units, int64_t measured_units) {
+        return std::min<int64_t>((2 * measured * units + measured_units) / (2 * measured_units),
                                  RAD_PLACE_SHADOW_SLOTS);
     };
     narrow.loan_weight = 0.5;
     wide.loan_weight = 1.5;
     caps->assign(p->classes.size(), RAD_PLACE_SHADOW_SLOTS);
-    (*caps)[(size_t)cls[0]] = cap(9, per, 64);
-    (*caps)[(size_t)cls[1]] = cap(18, per, 64);
-    (*caps)[(size_t)cls[2]] = cap(8, per, 64);
-    (*caps)[(size_t)*draft.begin()] = cap(3, per_draft, 20);
-    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps %lld/%lld/%lld/%lld "
-             "for %lld trunk and %lld draft experts a rank",
+    (*caps)[(size_t)cls[0]] = cap(9, narrow.n_units, 896);
+    (*caps)[(size_t)cls[1]] = cap(18, medium.n_units, 1408);
+    (*caps)[(size_t)cls[2]] = cap(8, wide.n_units, 256);
+    (*caps)[(size_t)*draft.begin()] = cap(3, head.n_units, 60);
+    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps %lld/%lld/%lld/%lld for "
+             "%lld/%lld/%lld trunk and %lld draft experts a rank",
              (long long)(*caps)[(size_t)cls[0]], (long long)(*caps)[(size_t)cls[1]],
              (long long)(*caps)[(size_t)cls[2]], (long long)(*caps)[(size_t)*draft.begin()],
-             (long long)per, (long long)per_draft);
+             (long long)narrow.n_units, (long long)medium.n_units, (long long)wide.n_units,
+             (long long)head.n_units);
 }
 
 /* The initial expert residency. Non-conditional units go to VRAM first, since they are read
