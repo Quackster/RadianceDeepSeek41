@@ -509,6 +509,31 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 
 }  // namespace
 
+/* Two output groups leave the third rank without any attention heads.
+ * Neither its trunk nor its block drafter reads rotary positions. */
+TEST(ds41_attention_zero_omits_rotary_tables) {
+    for (int rank : { 0, 2 }) {
+        Ds41Meta dm(2, false, true);
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, 3);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const bool attention = rank == 0;
+        CHECK_EQ(find_b(b, "rope_window") != nullptr, attention);
+        CHECK_EQ(find_b(b, "rope_compressed") != nullptr, attention);
+        auto trunk = kit(b, {}, { 8 }, 0);
+        auto ctx = context_pass(b, *trunk);
+        auto query = query_pass(b, 1, 3, 3);
+        auto passes = run_passes(b, deepseek41::step, { trunk.get(), ctx.get(), query.get() }, rank, 3);
+        REQUIRE(steps_ok(passes));
+        REQUIRE_EQ(passes.size(), (size_t)3);
+        for (const auto& pass : passes)
+            CHECK_EQ(issue_of(b, *pass, "rope_table") != nullptr, attention);
+    }
+}
+
 /* The fused all-reduce + post + collapse at three ranks, against the separate all-reduce (ar_pcn3
  * cleared): every world but three declares and issues the same program either way, and four ranks
  * fuse either way. On three ranks the fused op is declared on the layers a four-rank declare has it on, on every
