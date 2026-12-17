@@ -3471,6 +3471,8 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+    const auto* seqs = cfg_.prefill_map_cold && b->phase == RAD_PHASE_PREFILL
+                           ? sched_.step_seqs(b) : nullptr;
     for (auto& r : ranks_) {
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
@@ -3496,6 +3498,7 @@ int Engine::arena_step(const RadBatch* b) {
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
+        if (cfg_.prefill_map_cold) r->stager.set_sequence(seqs);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;

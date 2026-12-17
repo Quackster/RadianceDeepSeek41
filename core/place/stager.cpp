@@ -76,6 +76,9 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
         if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
     }
 
+    plan_ = &plan;
+    previous_step_ = -1;
+    use_history_ = false;
     mover_ = mover;
     region_ = region;
     low_ = low ? low : region;
@@ -120,6 +123,47 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
 }
 
+/* On consecutive large chunks, the previous chunk's zero counts predict which copies may
+ * be unnecessary. This is only a hint: a miss reads the expert at its pinned pool address,
+ * just like a unit that did not fit in the ring. The file stager never uses this prediction.
+ * Snapshot the selection before any routing reports for this pass, so stage_need and stage_units
+ * use exactly the same list even when a layer has to wait for space. */
+void PrefillStager::select_units(const RadBatch& b) {
+    const bool single = single_ && b.phase == RAD_PHASE_PREFILL && b.n_seq == 1 && b.n_tok >= 2048 &&
+                        b.n_tok <= INT32_MAX && !b.enc && !b.n_mm_rows && !b.n_bidi &&
+                        !b.score_only && !b.n_draft_out && b.max_q_len == b.n_tok;
+    use_history_ = single && b.step > 0 && previous_step_ == b.step - 1 &&
+                   b.max_ctx_len == previous_end_;
+    previous_step_ = single && !b.n_out && b.n_ahead > 0 ? b.step : -1;
+    if (previous_step_ >= 0) previous_end_ = b.max_ctx_len + b.n_tok;
+    if (!use_history_) return;
+
+    selected_.resize(layers_.size());
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& L = layers_[i];
+        auto& out = selected_[i];
+        int64_t n = 0;
+        const int32_t* hits = history_(history_ud_, b.step - 1, L.layer, &n);
+        /* A small or empty local shard is poor evidence, as is a partial or invalid report. */
+        int64_t total = 0;
+        if (hits && n > 0 && n <= INT32_MAX) {
+            for (int64_t e = 0; e < n; ++e) {
+                if (hits[e] < 0) { total = 0; break; }
+                total += hits[e];
+            }
+        }
+        if (total < 2048) {
+            out = L.units;
+            continue;
+        }
+        out.clear();
+        for (int32_t u : L.units) {
+            const int32_t e = plan_->units[(size_t)u].expert;
+            if (e < 0 || e >= n || hits[e] > 0) out.push_back(u);
+        }
+    }
+}
+
 /* Arms only for a trunk pass whose level has a ring and with at least min_rows tokens (see
  * stager.h). Layers the previous pass staged early are kept if it arms with the ring where they
  * are, and withdrawn if not. */
@@ -127,9 +171,11 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
     armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
     if (!armed_) {
+        previous_step_ = -1;
         withdraw_early();
         return false;
     }
+    if (history_) select_units(*b);
     if (want_ != base_) {
         withdraw_early();
         rebase_ = true;
@@ -226,7 +272,8 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     *got = kLater;
     const Layer& L = layers_[(size_t)li];
     int64_t unit = 0;
-    const int64_t need = mover_->stage_need(L.units, &unit);
+    const auto& units = use_history_ ? selected_[(size_t)li] : L.units;
+    const int64_t need = mover_->stage_need(units, &unit);
     if (need <= 0) { *got = kNone; return RAD_OK; }
     if (!now && need > ring_ / 2) return RAD_OK;
     /* A place that wraps past the region's end is two stretches, and the first may end with less
@@ -242,7 +289,7 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
-    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
+    RAD_TRY(mover_->stage_units(units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
     if (p.staged.empty()) {
         /* The gate paced this layer only; kept, it could be re-recorded before the next copy. */
         if (gate) after_.pop_back();
@@ -367,6 +414,7 @@ int PrefillStager::after_op(rad_op h, RadStream s) {
 int PrefillStager::end_pass(RadStream s) {
     if (!armed_) return RAD_OK;
     armed_ = false;
+    use_history_ = false;   /* the early layers of the next pass are always staged normally */
     int rc = RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
