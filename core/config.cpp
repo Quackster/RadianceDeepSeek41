@@ -1103,6 +1103,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-tail-64",
+                 "leave 64 to 79 trailing tokens after a linear checkpoint\n"
+                 "                                    on 16-token nearest-resume grids. May add one prefill\n"
+                 "                                    step. Off by default", &Config::prefill_tail_64),
         opt_flag("--prefill-short-first",
                 "rebalance a lone cold prompt's first and last chunks before\n"
                 "                                    its first checkpoint. Leaves at least half a step for the\n"

@@ -32,6 +32,12 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at exact TP6. | Compare selected IDs and weights after removing rank padding. |
 | `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including both gathers. |
 
+## Reusing prompts shorter than the checkpoint interval
+
+For a chat workload that repeatedly edits a short suffix, try `--prefill-tail-64` with `--prefix-resume nearest`. The option defaults off. On a 16-token linear-state grid with an interval of at least 8,192 and no spanning, it places a checkpoint 64 to 79 tokens before the end of chat history (before the generation prompt), or before the end of a plain text prompt. At least 2,048 tokens must remain between the preceding interval boundary and the checkpoint. It uses the existing snapshot and restore mechanism, including its window and prefix checks.
+
+This can add a prefill step and consume a snapshot slot. Compare the first request and follow-ups with identical shared prefixes. On a 65,536-token interval, a 19,005-token prompt with an eight-token generation suffix checkpoints at 18,928. A 68,001-token prompt with the same suffix keeps the 65,536 snapshot and adds one at 67,920.
+
 ## Packed KV cache
 
 Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer TP6 model (512 latent columns and 128 index columns), set `RADIANCE_DS41_PACK_KV` before loading. Start with a fresh cache whenever the layout changes.
