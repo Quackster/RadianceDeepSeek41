@@ -22,6 +22,7 @@
  * Every row is RAD_DOMAIN_DEVICE: libr4d is a gfx1201 kernel library with no host execution site.
  */
 
+#include "r4d_ds41_qkv.h"
 #include "r4d_plugin.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -2757,6 +2758,11 @@ static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("s
 #define D_22 "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake"
 #define D_23 "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y"
 
+static const RadConstraint cDs41Qkv[] = { C_GE("M", 1), C_LE("M", 6), C_IN("dtype", "bf16") };
+static int ds41_qkv_launch(const RadArgs* a, RadStream s) {
+    return r4d_ds41_qkv_slice(a, s, r4d_rad_gemm_bf16_m64);
+}
+
 static const RadConstraint cGemmNtMulti[] = {
     C_GE("M", 1), C_DIV("K", 16), C_GE("N0", 1), C_IN("dtype", "bf16"),
 };
@@ -4843,6 +4849,12 @@ ROW_DEV("gemm_bf16_nt_tiled", "gemm_nt", "gemm",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R4D_PRIO_GEMM_BF16_TILED, cGemmNtTiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt),
 
+ROW_DEV_NOTUNE("ds41_qkv_slice_bf16", "ds41_qkv_slice", "gemm",
+    "one quarter of the concatenated DeepSeek query and key projections",
+    "M in [1,6], K=5120, bf16, four attention ranks",
+    "bf16 A / W / C, fp32 accumulate, full-width split K",
+    R4D_PRIO_ONLY, cDs41Qkv, ds41_qkv_launch, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "up to three gemm_nt over one or two activations at one M and K, one launch",
     "M >= 1; K%16; N0, N1, N2 runtime; bf16",
@@ -6474,6 +6486,7 @@ extern "C" int rad_kernel_chain(int i) {
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {
+        "ds41_qkv_slice_bf16",
         /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
         "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
         "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",

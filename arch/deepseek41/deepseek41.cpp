@@ -309,6 +309,7 @@ struct Layer {
     rad_buf ids = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
+    rad_op qkv_part = 0, qkv_gather = 0, qkv_q = 0, qkv_kv = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
@@ -440,6 +441,7 @@ struct Model {
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
+    rad_buf qkv_slice = 0, qkv_all = 0;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
@@ -1043,6 +1045,14 @@ static int buffers(RadBuilder* b, Model& m) {
     m.pre_f = decl_b(b, nm.f("pre_ffn"), RAD_F32, { T, c.hc });
     m.post = decl_b(b, nm.f("post"), RAD_F32, { T, c.hc });
     m.comb = decl_b(b, nm.f("comb"), RAD_F32, { T, c.hc * c.hc });
+    const char* shard = std::getenv("RADIANCE_DS41_QKV_SHARD");
+    if (shard && !std::strcmp(shard, "1") && g.wire_exact && (g.world == 4 || g.world == 6) &&
+        m.aw == 4 && c.n_layer == 40 && D == 5120 && c.q_lora == 1280 && c.head_dim == 512) {
+        const auto n = std::min<int64_t>(T, 6);
+        m.qkv_slice = bf("qkv_slice", { n, 448 });
+        m.qkv_all = bf("qkv_all", { n, 448 * g.world });
+        if (!m.qkv_slice || !m.qkv_all) return RAD_E_INVAL;
+    }
     m.qr = bf("q_lora", { T, c.q_lora });
     m.qrn = bf("q_lora_normed", { T, c.q_lora });
     m.q = bf("q", { T, HD });
@@ -1230,6 +1240,47 @@ static void moe_names(Model& m, int l, MoeQ::Src* s) {
 }
 
 /* ------------------------------------------------------------------ one layer */
+/* The participation test must be identical on every rank: even ranks
+ * without attention heads issue the gather, contributing zero padding. */
+static bool qkv_verify(const RadBatch* b) {
+    const auto n = b->n_tok;
+    return b->phase == RAD_PHASE_DECODE && !b->draft_pass && (n == 3 || n == 6) &&
+           b->n_seq == 1 && b->n_seq_decode == 1 && b->n_tok_decode == n && b->n_out == n &&
+           b->n_spec == n - 1 && !b->spec_parent && !b->n_bidi && !b->n_mm_rows && !b->vl_mask &&
+           !b->gen && !b->score_only && !b->control_vector && !b->lora_slot && !b->n_plugin_words &&
+           !b->enc_n_patch && !b->enc && !b->n_checkpoints && !b->ckpt_cut;
+}
+
+static int qkv_ops(RadBuilder* b, Model& m, Layer& L) {
+    if (!m.qkv_slice || L.l < 3) return RAD_OK;
+    const auto n = std::min<int64_t>(m.g.max_tok, 6);
+    if (m.zero) {
+        L.qkv_part = op(b, "fill", { RAD_RANGE("M", 1, n), RAD_INT("n", 448),
+                                    RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0) },
+                        {}, {}, { m.qkv_slice });
+    } else {
+        if (m.wty.count(L.wq_a) || m.wsc.count(L.wq_a) || m.wty.count(L.wkv) || m.wsc.count(L.wkv))
+            return RAD_E_UNSUPPORTED;
+        L.qkv_part = fused(b, "ds41_qkv_slice", { RAD_RANGE("M", 1, n), RAD_STR("dtype", "bf16") },
+                           { L.wq_a, L.wkv }, { m.xn }, { m.qkv_slice });
+    }
+    L.qkv_gather = op(b, "all_gather", { RAD_INT("world_size", m.g.world),
+                       RAD_RANGE("numel", 448, 448 * n), RAD_STR("dtype", "bf16"), RAD_INT("row", 448) },
+                      {}, { m.qkv_slice }, { m.qkv_all });
+    if (!L.qkv_part || !L.qkv_gather) return RAD_E_UNSUPPORTED;
+    if (!m.zero) {
+        auto copy = [&](int cols, rad_buf out) {
+            return op(b, "cast", { RAD_RANGE("M", 1, n), RAD_INT("n", cols),
+                                  RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
+                      {}, { m.qkv_all }, { out });
+        };
+        L.qkv_q = copy(1280, m.qr);
+        L.qkv_kv = copy(512, m.kv);
+        if (!L.qkv_q || !L.qkv_kv) return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1431,6 +1482,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             DS_TRY(rad_bind_layer_kv(b, l, m.comp[r]));
             DS_TRY(rad_kv_group_zero(b, m.comp[r]));
         }
+        DS_TRY(qkv_ops(b, m, L));
         L.attn_fill = op(b, "fill", { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_STR("dtype", "bf16"),
                                       RAD_F64("value", 0.0) },
                          {}, {}, { m.attn_out });
@@ -1450,6 +1502,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.wkv = lw(b, m, nm.f("blk.%d.attn_kv.weight", l), hd, D, grp);
         L.kv_norm = w("blk.%d.attn_kv_a_norm.weight", RAD_F32, { hd });
         L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv);
+        DS_TRY(qkv_ops(b, m, L));
         L.kv_f = norm_rope_rt(b, m, T, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", m.kv, m.kvn, cs);
         if (!L.kv_f) {
             L.kv_n = rmsnorm(b, m, T, L.kv_norm, hd, m.kv, m.kvn);
@@ -2790,6 +2843,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
         col_a();
         if (!late) mix_a();
         if (m.zero) {
+            if (L.qkv_gather && qkv_verify(batch)) {
+                RAD_ISSUE_N(x, L.qkv_part, T, brows(m.qkv_slice, T));
+                RAD_ISSUE_N(x, L.qkv_gather, T * 448, brows(m.qkv_slice, T), brows(m.qkv_all, T));
+            }
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
             if (L.norm_a)
@@ -2969,7 +3026,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
              * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
             c_gemm();
-            q_a(); kv_g();
+            if (L.qkv_gather && qkv_verify(batch)) {
+                RAD_ISSUE_N(x, L.qkv_part, T, brows(m.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv),
+                            brows(m.qkv_slice, T));
+                RAD_ISSUE_N(x, L.qkv_gather, T * 448, brows(m.qkv_slice, T), brows(m.qkv_all, T));
+                RAD_ISSUE_N(x, L.qkv_q, T, bcol(m.qkv_all, 0, 1280, T), brows(m.qr, T));
+                RAD_ISSUE_N(x, L.qkv_kv, T, bcol(m.qkv_all, 1280, 512, T), brows(m.kv, T));
+            } else {
+                q_a(); kv_g();
+            }
             i_w(); c_work();
             q_an();
             if (!L.kv_f) kv_n();
