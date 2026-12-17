@@ -11,6 +11,7 @@
 #include "device/directio.h"
 #include "mem/pools.h"
 #include "mem/vram_budget.h"
+#include "place/early_tiering.h"
 #include "place/heat.h"
 #include "place/mover.h"
 #include "place/stager.h"
@@ -757,6 +758,56 @@ TEST(heat_caps_what_one_histogram_credits) {
     h.observe_ids(0, small_ids, small, 1);
     CHECK_EQ(h.heat(c), 12.0f);
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
+}
+
+TEST(early_tiering_accepts_only_a_single_text_decode_on_ready_ranks) {
+    RadBatch b{};
+    b.phase = RAD_PHASE_DECODE;
+    b.n_seq = b.n_out = 1;
+    b.n_tok = 3;
+    CHECK(EarlyTiering::eligible(b, 6));
+    CHECK(!EarlyTiering::eligible(b, 4));
+    b.n_tok = 16;
+    CHECK(EarlyTiering::eligible(b, 6));
+    b.n_tok = 17;
+    CHECK(!EarlyTiering::eligible(b, 6));
+    b.n_tok = 0;
+    CHECK(!EarlyTiering::eligible(b, 6));
+    b.n_tok = 1;
+    auto rejected = [](RadBatch batch) { CHECK(!EarlyTiering::eligible(batch, 6)); };
+    RadBatch x = b;
+    x.n_seq = 2; rejected(x);
+    x = b; x.n_out = 0; rejected(x);
+    x = b; x.phase = RAD_PHASE_PREFILL; rejected(x);
+    x = b; x.draft_pass = 1; rejected(x);
+    x = b; x.enc = 1; rejected(x);
+    x = b; x.n_mm_rows = 1; rejected(x);
+    x = b; x.n_bidi = 1; rejected(x);
+    x = b; x.score_only = 1; rejected(x);
+    CHECK(EarlyTiering::ready(40, 43, true, true));
+    CHECK(!EarlyTiering::ready(0, 43, true, true));
+    CHECK(!EarlyTiering::ready(40, 40, true, true));
+    CHECK(!EarlyTiering::ready(40, 43, false, true));
+    CHECK(!EarlyTiering::ready(40, 43, true, false));
+}
+
+TEST(early_tiering_pairs_the_sampler_tick_once_and_discards_stale_releases) {
+    EarlyTiering ticket;
+    CHECK(!ticket.take(0, true));
+    ticket.arm(0);
+    CHECK(ticket.take(0, true));
+    CHECK(!ticket.take(0, true));
+    ticket.arm(1);
+    CHECK(!ticket.take(2, true));
+    CHECK(!ticket.take(1, true));
+    ticket.arm(3);
+    CHECK(!ticket.take(3, false));
+    CHECK(!ticket.take(3, true));
+    for (int i = 4; i < 32; ++i) {
+        CHECK(!ticket.take(i, false));
+        if (i % 2) ticket.arm(i);
+        CHECK_EQ(ticket.take(i, true), i % 2 != 0);
+    }
 }
 
 TEST(short_expert_history_keeps_profile_separate_from_traffic) {

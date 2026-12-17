@@ -499,6 +499,14 @@ TEST(expert_fast_adapt_is_opt_in) {
     CHECK(c.expert_fast_adapt);
 }
 
+TEST(early_promotion_is_a_separate_opt_in) {
+    Config c;
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(!c.expert_early_promote);
+    CHECK_EQ(parse({ "--expert-early-promote" }, &c), RAD_OK);
+    CHECK(c.expert_early_promote);
+}
+
 TEST(prefill_map_cold_is_opt_in) {
     Config c;
     CHECK(!c.prefill_map_cold);
