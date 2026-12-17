@@ -2249,13 +2249,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
     index_runs(m);
-    /* The indexer's runs too: the real declare names one index_score op a run (iparts of them, at
-     * irows rows), and a sizing declare must name the same graph (the core compares the ops). The
-     * step splits a step of T rows by the real irows, so a level's plane keeps that height. */
-    if (real) {
-        m.irows = real->irows;
-        m.iparts = real->iparts;
-    }
+    /* Keep the real number of index_score ops so every level declares the same
+     * graph. index_runs already caps the plane at min(max_tok, real->irows):
+     * no run can score more rows than the step has. */
+    if (real) m.iparts = real->iparts;
     DS_TRY(buffers(b, m));
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
