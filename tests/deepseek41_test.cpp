@@ -370,6 +370,72 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_EXPERT_RATES";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "1", 1);
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (bool mx : { false, true }) for (int rank = 0; rank < 6; ++rank) {
+        Ds41Meta dm(2, false, true);
+        dm.meta.n_expert = 72;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, 6);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        if (mx) {
+            const auto e = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+            b.encs.emplace_back("blk.3.ffn_gate_up_exps", e);
+            b.encs.emplace_back("blk.3.ffn_down_exps", e);
+        }
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.dsp.on);
+        for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
+            const auto& moe = layer->moe;
+            if (mx && layer == &m.dsp.st[0]) {
+                CHECK(layer->expert_order.empty());
+                CHECK(moe.op_hq != 0);
+                CHECK(moe.gq_exp.op_quant != 0);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                continue;
+            }
+            REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
+            for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
+                REQUIRE(h && h <= b.weights.size());
+                CHECK(b.weights[h - 1].row_order == layer->expert_order);
+            }
+            REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
+            CHECK(moe.op_hq != 0);
+            CHECK(moe.gq_exp.op_quant != 0);
+            for (int i = 0; i < 12; ++i) {
+                const int id = 12 * rank + 3 * (i % 4) + i / 4;
+                CHECK_EQ(moe.gid(i), id);
+            }
+        }
+    }
+}
+
 TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     struct Env {
         const char* key = "RADIANCE_DS41_SPLIT_INDEX";
