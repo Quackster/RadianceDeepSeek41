@@ -370,6 +370,39 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+TEST(ds41_tp6_packed_cache_declares_separate_row_widths) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_PACK_KV";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "1", 1);
+    Ds41Meta dm(2, false, true, 40, false, 3, 5);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    auto c = ds41_ctx(RAD_F8E4M3, 0, 6);
+    c.max_spec = 5;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+    std::map<std::string, const RecKV*> groups;
+    for (const auto& g : b.kv_groups) groups[g.name] = &g;
+    for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
+        REQUIRE(groups.count(key));
+        CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+    }
+    CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
+    CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
+    CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
+    CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
+    int count = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "attn_sparse_sink_packed") ++count;
+        CHECK(o.op != "attn_sparse_sink");
+    }
+    CHECK(count >= 43);
+}
+
 TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
     struct Env {
         const char* key = "RADIANCE_DS41_EXPERT_RATES";
