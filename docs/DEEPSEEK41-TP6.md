@@ -30,7 +30,7 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | `--prefill-short-first` | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
 | `RADIANCE_DS41_SPLIT_INDEX=1` | Compare 2,048, 4,096 and 8,192 rows against an ineligible uneven height. | Check selected positions after the gather and rank participation, including ranks 4 and 5. |
 | `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at exact TP6. | Compare selected IDs and weights after removing rank padding. |
-| `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including both gathers. |
+| `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including the native gather and both pitched copies. |
 
 ## Reusing prompts shorter than the checkpoint interval
 
@@ -73,10 +73,28 @@ The checkpoint was DeepSeek V4.1 Flash 1214 with mixed 1/2/3-bit trunk experts (
 | Variant | Short checks | Sampled decode | Acceptance | 19,005 uncached prompt | Follow-up cache |
 |---|---:|---:|---:|---:|---|
 | Reference with mixed experts and packed KV | 9/9 | 37.18 tok/s | 36.63% | 528 tok/s | 0 tokens |
-| All optional paths below | 8/9 | stopped | — | — | — |
+| Seven optional graph switches | 8/9 | stopped | — | — | — |
 
 The reference pooled 24 single-stream requests over eight prose and code prompts with three seed sets. Decode excludes the first token. The response checks passed 21/24, missing the same bicycle-shop story check across all three seeds. The cold prompt retrieved the expected codeword. Both follow-ups answered correctly but failed the cache-reuse requirement. The checkpoint interval was 65,536 with nearest resume.
 
-The second run enabled the DS41 switches for QKV sharding, split index, routing rows, fused all-reduce, DSpark fusion, QB normalization and Q deduplication, plus cold prefill mapping and short-first prefill. Two greedy outputs changed. On the Python task, the response reached 128 tokens before emitting the requested function. This run cannot establish which switch caused the difference or support an end-to-end speedup claim. Keep the options disabled by default.
+The second run enabled the DS41 switches for QKV sharding, split index, routing rows, fused all-reduce, DSpark fusion, QB normalization and Q deduplication. The original launcher wrote the active configuration before adding cold mapping and short-first prefill, so both were off. Two greedy outputs changed. On the Python task, the response reached 128 tokens before emitting the requested function. This run cannot establish which switch caused the difference or support an end-to-end speedup claim. Keep the options disabled by default.
 
-The opt-in `prefill-tail-64` change follows the measurements above. Host scheduler tests cover both the 19,005-token and 68,001-token cases. The six-card cache check is pending.
+## Follow-up validation on gfx1201
+
+The linked device tests covered [four- and six-card verification projections](DEEPSEEK41-QKV.md), [six-card router logits, IDs and weights](DEEPSEEK41-ROUTER.md), and [distributed index selection and attention](DEEPSEEK41-PREFILL.md). The [staging comparison](DEEPSEEK41-STAGE.md) reports whole-request transfer counters. Kernel timings have different scopes and cannot be added to estimate generation speed.
+
+The six-card PCN comparison checked capture and repeated replay, including the 33-row separate fallback. The 1,285,079,040 BF16 word comparisons across the junction buffers matched. At 32 rows the separate, default fused and forced-wide medians were 137.80, 63.70 and 154.09 µs. The default tail was faster than forced wide here. A separate QB normalization comparison used gains from 43 trunk and draft layers with synthetic BF16 inputs on all six cards. Normalized values, quantized codes and scales matched in ordinary and chained HIP launches. These checks do not isolate the earlier generation difference.
+
+## Other tensor parallel widths
+
+The mixed-rate switch alone supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 69,094 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. Full checkpoint performance at these widths remains unmeasured.
+
+The calibrated order file, packed KV, row-sharded routing, fast adaptation and early promotion currently require six ranks. The last two are coupled through the planner. Separately, the low-rate packed and short-run IQR paths check for at most 64 experts per projection group. Smaller cohorts can still qualify at lower TP. The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives.
+
+## Full-model follow-up
+
+With packed KV, row routing, split index, cold mapping and the 64-token tail checkpoint, the six-card integration run passed 17/17 request checks. This included nine short checks, three 19K requests, two concurrent requests and three 68K requests. Both follow-ups reused 18,928 tokens at 19K and 67,920 at 68K. Cold requests had zero hits. Both lengths passed retrieval and continuation checks.
+
+Of 14 requests with reference results, 13 matched the output text and token IDs exactly. The Python response diverged in the docstring at token 84 and still contained the requested function. The 68K checks used expected answers without a paired reference. The short-first switch was enabled but blocked by the original staging floor in this run. The [separate scheduler rerun](DEEPSEEK41-LEADING.md) verified the final floor fix and exact greedy continuation on three prompts.
+
+The earlier seven-switch configuration failed one Python check at the 128-token limit. Its cause is unresolved. Keep those options off by default. Results from isolated kernels and short requests do not establish sustained production throughput or parity for every combination.
