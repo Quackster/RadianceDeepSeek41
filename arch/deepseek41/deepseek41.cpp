@@ -310,7 +310,8 @@ struct Layer {
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
-    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
+    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qb_f = 0;
+    bool reuse_qa = false, reuse_kv = false, reuse_qb = false, reuse_context = false;
     rad_op qkv_part = 0, qkv_gather = 0, qkv_q = 0, qkv_kv = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
@@ -417,6 +418,7 @@ struct Dsp {
 struct IqrQOp {
     rad_op op = 0;
     rad_buf codes = 0, scales = 0;
+    bool rotated = false;
 };
 
 /* The step's trims (Model::trim), neither of which changes a byte of the output: each layer's
@@ -482,6 +484,7 @@ struct Model {
     Ds41Vision vis;
     /* The quantiser each dense GEMM waits for (linear()). */
     std::map<rad_op, IqrQOp>           qops;
+    bool fuse_qb = false, dedup_q = false;
     rad_buf iqr_q8 = 0, iqr_s8 = 0;   /* [max_tok, widest K] i8; [max_tok, widest K / 128] f32 */
     int64_t win_bs = 0;
     /* model-wide weights and ops */
@@ -775,7 +778,7 @@ static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_
         if (wrb > 1) ps.push_back(RAD_INT("w_rb", wrb));
         std::vector<rad_weight> wts = { w, s->second };
         const rad_op h = op(b, "gemm_nt_q", ps, wts, { pair.first, pair.second }, { y });
-        if (h) m.qops[h] = IqrQOp{ qop, pair.first, pair.second };
+        if (h) m.qops[h] = IqrQOp{ qop, pair.first, pair.second, rot };
         return h;
     }
     const auto t = m.wty.find(w);
@@ -790,11 +793,11 @@ static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_
 }
 /* Quantised GEMMs take both activation planes and both weight planes. */
 static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a, rad_weight w,
-                      RadOperand y) {
+                      RadOperand y, bool reuse = false) {
     const auto q = m.qops.find(h);
     if (q != m.qops.end()) {
         const auto& p = q->second;
-        RAD_ISSUE_N(x, p.op, rows, a, brows(p.codes, rows), brows(p.scales, rows));
+        if (!reuse) RAD_ISSUE_N(x, p.op, rows, a, brows(p.codes, rows), brows(p.scales, rows));
         RAD_ISSUE_N(x, h, rows, brows(p.codes, rows), brows(p.scales, rows), RAD_W(w),
                     RAD_W(m.wsc.at(w)), y, RAD_NONE, RAD_NONE);
         return;
@@ -901,6 +904,61 @@ static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
     if (!h || !rad_op_resolved(b, h)) return 0;
     return rw(b, h, rd, wr);
 }
+/* The fused norm writes both outputs of the unfused chain. The indexer can
+ * still read the unrotated, rounded BF16 query while Q-B reads the codes. */
+static rad_op query_norm_pair(RadBuilder* b, const Model& m, const Layer& L, int64_t rows,
+                              rad_buf input, rad_buf output) {
+    const auto q = m.qops.find(L.q_b);
+    if (!m.fuse_qb || q == m.qops.end() || !q->second.rotated) return 0;
+    const auto& p = q->second;
+    return fused(b, "rmsnorm_had_quant_i8g",
+                 { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.q_lora), RAD_F64("eps", m.c.eps),
+                   RAD_INT("group", m.wgroup.at(L.wq_b)), RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0) },
+                 { L.q_norm }, { input }, { p.codes, p.scales, output });
+}
+
+static void issue_query_norm(RadCtx* x, const Model& m, const Layer& L, int64_t rows,
+                             rad_buf input, rad_buf output) {
+    if (L.qb_f) {
+        const auto& p = m.qops.at(L.q_b);
+        RAD_ISSUE_N(x, L.qb_f, rows, brows(input, rows), RAD_NONE, RAD_W(L.q_norm),
+                    brows(p.codes, rows), brows(p.scales, rows), brows(output, rows));
+    } else
+        RAD_ISSUE_N(x, L.q_an, rows, brows(input, rows), RAD_W(L.q_norm), brows(output, rows));
+}
+
+static void plan_query_pairs(Model& m) {
+    if (!m.fuse_qb && !m.dedup_q) return;
+    /* Only consecutive consumers of the same input share a pair. Pair identity
+     * checks K and scale group. Plain and Hadamard-rotated inputs never mix. */
+    const auto share = [&](rad_op a, rad_op b) {
+        if (!m.dedup_q) return false;
+        const auto x = m.qops.find(a), y = m.qops.find(b);
+        return x != m.qops.end() && y != m.qops.end() && x->second.codes == y->second.codes &&
+               x->second.scales == y->second.scales && x->second.rotated == y->second.rotated;
+    };
+    for (auto& L : m.layers) {
+        /* The compressor, Q-A and KV consume xn. The index projection issues
+         * between query norm and Q-B, so its quantiser may overwrite the pair. */
+        L.reuse_qa = L.src && share(L.c_gemm, L.q_a);
+        L.reuse_kv = share(L.q_a, L.kv_g);
+        if (L.i_score && m.qops.count(L.i_q)) {
+            L.qb_f = 0;
+            L.reuse_qb = share(L.i_q, L.q_b);
+        }
+    }
+    rad_op previous = 0;
+    for (auto& L : m.dsp.st) {
+        /* Unlike the trunk, DSpark issues Q-B between Q-A and KV. All context
+         * projections read a single, unchanged set of normalized tap rows. */
+        const auto qb = m.qops.find(L.q_b);
+        L.reuse_kv = share(L.q_a, L.kv_g) &&
+                     (qb == m.qops.end() || m.qops.at(L.q_a).codes != qb->second.codes);
+        L.reuse_context = share(previous, L.d_kv);
+        previous = L.d_kv;
+    }
+}
+
 /* rmsnorm (x, w -> y) then rope_rows and roundtrip over y, as one op: one head of n columns. */
 static rad_op norm_rope_rt(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
                            int64_t block, const char* fmt, const char* scale, rad_buf x, rad_buf y,
@@ -1747,6 +1805,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.q_a = linear(b, m, T, L.wq_a, c.q_lora, D, m.xn, m.qr);
         L.q_an = rmsnorm(b, m, T, L.q_norm, c.q_lora, m.qr, m.qrn);
         L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q);
+        L.qb_f = query_norm_pair(b, m, L, T, m.qr, m.qrn);
         const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
         L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
         L.wkv = lw(b, m, nm.f("blk.%d.attn_kv.weight", l), hd, D, grp);
@@ -2176,6 +2235,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
         L.q_a = linear(b, m, Q, L.wq_a, c.q_lora, D, d.xn, d.qr);
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
         L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q);
+        L.qb_f = query_norm_pair(b, m, L, Q, d.qr, d.qrn);
         L.q_rope = rope_rows(b, m, Q, g.n_head, hd, 0, d.q, m.cs_a);
         L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
         L.kv_f = norm_rope_rt(b, m, Q, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.kv_, d.kvn, m.cs_a);
@@ -2600,6 +2660,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
     m.trim = step_trims;
+    if (const char* value = std::getenv("RADIANCE_DS41_QB_NORM")) m.fuse_qb = !std::strcmp(value, "1");
+    if (const char* value = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(value, "1");
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
@@ -2791,6 +2853,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
+    plan_query_pairs(m);
     /* The vision tower last: its blocks are separate movement units after every language layer. */
     DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd, (int)c.n_layer));
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "
@@ -2824,7 +2887,7 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
     RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
     for (const auto& L : d.st) {
-        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
+        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T), L.reuse_context);
         if (L.d_kv_f)
             RAD_ISSUE_N(x, L.d_kv_f, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T),
                         brows(m.cs_a, g.max_ctx), pos);
@@ -2884,10 +2947,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         } else {
             if (!L.cn_a) RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
             lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
-            RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
-            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+            issue_query_norm(x, m, L, T, d.qr, d.qrn);
+            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T), L.qb_f != 0);
             RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
-            lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));
+            lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T), L.reuse_kv);
             if (L.kv_f)
                 RAD_ISSUE_N(x, L.kv_f, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T),
                             brows(m.cs_a, g.max_ctx), pos);
@@ -3219,11 +3282,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * is in the other chain, so a recorded pass can leave it unordered behind it (the
              * tape's hazard check) and the two chains' dispatches overlap; one after the other,
              * every op but kv_g waits for the one before. Same kernels on the same operands. */
-            const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
-            const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
-            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T)); };
+            const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T), L.reuse_qa); };
+            const auto q_an = [&] { issue_query_norm(x, m, L, T, m.qr, m.qrn); };
+            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), L.qb_f || L.reuse_qb); };
             const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
-            const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
+            const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T), L.reuse_kv); };
             /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
              * kv_n here and kv_rope / kv_q at the next two points. */
             const auto kv_n = [&] {

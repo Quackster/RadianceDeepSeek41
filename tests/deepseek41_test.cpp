@@ -987,6 +987,76 @@ TEST(ds41_quantised_grouped_output_writes_dense_tiles_then_copies_with_the_actua
     }
 }
 
+TEST(ds41_query_quantiser_reuse_obeys_input_rotation_group_and_intervening_writes) {
+    Ds41Option fuse("RADIANCE_DS41_QB_NORM", "1");
+    Ds41Option reuse("RADIANCE_DS41_DEDUP_Q", "1");
+    const auto plain = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto rot = plain;
+    rad_enc_copy_str(rot.transform, "fwht128");
+    for (int mode = 0; mode < 6; ++mode) {
+        /* Q-A and KV share a 256-wide input. A Q-B of the same width and group
+         * overwrites it in DSpark, where KV runs after Q-B. */
+        const bool same_width = mode == 1, indexed = mode == 2;
+        const bool unrotated = mode == 3, refused = mode == 4, wide = mode == 5;
+        Ds41Meta dm(2, false, true, 3, false, 3, 5);
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == "deepseek41.attention.q_lora_rank")
+                dm.vp[i] = same_width || wide ? "256" : "128";
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        b.encs.emplace_back("attn_q_a.weight", rot);
+        b.encs.emplace_back("attn_kv.weight", unrotated ? plain : rot);
+        for (int l = 0; l < 6; ++l)
+            b.encs.emplace_back("blk." + std::to_string(l) + ".attn_q_b.weight", wide ? rad_enc_iq8r() : rot);
+        if (indexed) b.encs.emplace_back("indexer.attn_q_b.weight", rot);
+        if (refused) b.refuse.insert("rmsnorm_had_quant_i8g");
+        auto c = ds41_ctx(RAD_BF16, 0, 6);
+        c.max_spec = 5;
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        const auto& d = m.dsp;
+        const auto trunk = kit(b, { 3 }, {});
+        const auto ctx = context_pass(b, *trunk);
+        const auto query = query_pass(b, 1, 5, 5);
+        const auto steps = run_passes(b, deepseek41::step, { trunk.get(), ctx.get(), query.get() }, 0, 6);
+        REQUIRE(steps_ok(steps));
+        const auto count = [&](int pass, rad_op op) {
+            int n = 0;
+            for (const auto& i : steps[pass]->issues) if (i.op == op) ++n;
+            return n;
+        };
+        REQUIRE(m.layers[1].i_score);
+        for (int pass : { 0, 2 }) {
+            const auto& layers = pass ? d.st : m.layers;
+            for (const auto& l : layers) {
+                const bool idx = indexed && l.i_score;
+                const bool fused = !idx && !refused;
+                CHECK_EQ(l.qb_f != 0, fused);
+                CHECK_EQ(l.reuse_kv, !unrotated && (!pass || !same_width));
+                CHECK_EQ(l.reuse_qb, idx);
+                CHECK_EQ(count(pass, l.q_an), fused ? 0 : 1);
+                CHECK_EQ(count(pass, m.qops.at(l.kv_g).op), l.reuse_kv ? 0 : 1);
+                CHECK_EQ(count(pass, m.qops.at(l.q_b).op), fused || idx ? 0 : 1);
+                if (fused) {
+                    CHECK_EQ(count(pass, l.qb_f), 1);
+                    CHECK_EQ(pint(b.op_of(l.qb_f), "group"), wide ? 256 : 128);
+                    for (const auto& issue : steps[pass]->issues) if (issue.op == l.qb_f) {
+                        REQUIRE_EQ(issue.opd.size(), 6u);
+                        CHECK_EQ(issue.opd[3].handle, m.qops.at(l.q_b).codes);
+                        CHECK_EQ(issue.opd[4].handle, m.qops.at(l.q_b).scales);
+                        CHECK_EQ(issue.opd[5].handle, pass ? d.qrn : m.qrn);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < d.st.size(); ++i) {
+            CHECK_EQ(count(1, d.st[i].d_kv), 1);
+            CHECK_EQ(count(1, m.qops.at(d.st[i].d_kv).op), i == 0 ? 1 : 0);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* ==================================================================== opt-in decode switches */
