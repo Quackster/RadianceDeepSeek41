@@ -11484,6 +11484,45 @@ void iota_cases(const Plugin& pl) {
 }
 
 
+/* Compare the register selection with a stable sort, including ties across
+ * chunks, masked blocks, BF16 and FP32 scores and a row shorter than K. */
+void ds41_topk_cases(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "ds41_index_topk");
+    constexpr int M = 3, K = 512;
+    for (int width : { 2048, 8191, 24577, 131072 }) {
+        const int words = (width + 255) / 256;
+        std::vector<int32_t> mask(M * words, 0x55555555);
+        std::vector<int32_t> pos = { width - 1, width - 3, 127 };
+        std::vector<float> scores(M * width);
+        std::vector<int32_t> want(M * K, -1);
+        for (int m = 0; m < M; ++m) {
+            std::vector<int32_t> ids;
+            float* row = scores.data() + m * width;
+            for (int j = 0; j < width; ++j) {
+                row[j] = m == 1 ? (j % 7997) * 0.00001f : (float)(j % 13 - 6);
+                if (j % 71 == 0) row[j] = -std::numeric_limits<float>::infinity();
+                if (j % 97 == 0) row[j] = std::numeric_limits<float>::quiet_NaN();
+                if (j <= pos[m] && (j / 8) % 2 == 0 && std::isfinite(row[j])) ids.push_back(j);
+            }
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+            if (ids.size() > K) ids.resize(K);
+            std::sort(ids.begin(), ids.end());
+            std::copy(ids.begin(), ids.end(), want.begin() + m * K);
+        }
+        void* ds = up_f32(scores), *dk = up_i32(mask), *dp = up_i32(pos), *out = dalloc(M * K * 4);
+        if (!ds || !dk || !dp || !out) { ok("ds41 index_topk", false, "alloc"); return; }
+        for (int chain : { 0, 1 }) {
+            st_memset(out, 0x55, M * K * 4);
+            const int rc = launch(r, { T(ds, RAD_F32, { M, width }), T(dk, RAD_I32, { M, words }),
+                                       T(dp, RAD_I32, { M }), T(out, RAD_I32, { M, K }) },
+                                  { PI("M", M), PI("width", width), PI("topk", K), PI("ratio", 1),
+                                    PI("block", 8), PI("chain", chain) });
+            ok(fmt("ds41 index_topk width %d chain %d", width, chain).c_str(),
+               rc == RAD_OK && down_i32(out, M * K) == want, fmt("rc %d", rc));
+        }
+    }
+}
+
 /* DeepSeek-V4.1's E4M3 KV entries (rad_kv_fp8.h). entry_store packs each entry on the device into
  * the bytes the host packer gives; attn_sparse_sink (latent_format e4m3_e4m3_16) and index_score
  * (key_format e4m3_ue8m0_32) over that E4M3 cache give the bf16 cache's outputs bit for bit, in
@@ -39727,6 +39766,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("breeze_reference") || sel("vq_euclidean_f32") || sel("elu_f32") ||
         sel("gemm_f32_nt") || sel("layernorm_f32") || sel("gelu_f32") || sel("attn_dense_h64_f32"))
         au::breeze_reference_cases(pl);
+    if (sel("ds41_index_topk")) au::ds41_topk_cases(pl);
     if (sel("frame_store")) au::frame_store_cases(pl);
     /* DeepSeek-V4.1's E4M3 KV cache entries against its bf16 cache, bit for bit */
     {
