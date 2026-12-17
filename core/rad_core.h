@@ -1181,6 +1181,9 @@ struct Config {
     bool    copyless_residents = false;
     /* --expert-fast-adapt: short-history placement for TP6 top-6 expert parallelism. */
     bool    expert_fast_adapt = false;
+    /* --expert-early-promote: wait for previous decode work before taking the
+     * next pipelined trunk's residency snapshot. Requires --expert-fast-adapt. */
+    bool    expert_early_promote = false;
     /* --prefill-map-cold: on continued prompts, leave pooled experts unused in the preceding
      * chunk at their mapped addresses instead of copying them to the staging ring. */
     bool    prefill_map_cold = false;

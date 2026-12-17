@@ -172,6 +172,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-fast-adapt` | off | Use short routing history for TP6 DeepSeek V4.1 expert placement. Requires dynamic expert tiering, `copyless-residents` and no weights disk tier. |
+| `expert-early-promote` | off | With `expert-fast-adapt`, try moving completed promotions ahead of the next pipelined single-sequence decode. Requires six DMA movers and 43 routing layers. The extra host wait can cost more than it saves on warm prompts. |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |

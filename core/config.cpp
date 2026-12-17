@@ -1065,6 +1065,10 @@ const std::vector<ConfigOpt>& config_opts() {
                  "use short routing history for TP6 DeepSeek V4.1 expert placement\n"
                  "                                    with --copyless-residents and no disk tier. Use a decode\n"
                  "                                    profile to seed the history. Off by default", &Config::expert_fast_adapt),
+        opt_flag("--expert-early-promote",
+                 "run --expert-fast-adapt before the next pipelined decode\n"
+                 "                                    on one sequence. Adds a host wait. Off by default",
+                 &Config::expert_early_promote),
         opt_flag("--prefill-map-cold",
                 "on long single-sequence prefills, leave pooled experts unused\n"
                 "                                    in the preceding chunk in pinned memory. Saves staging\n"
