@@ -11556,7 +11556,7 @@ std::vector<float> draw(int64_t rows, int64_t n, int fmt) {
     for (int64_t b = 0; b < rows * n / blk; ++b) {
         const uint32_t k = nxt() % 24;
         float sc;
-        if (fmt == RAD_KVF_E4M3_E4M3_16)
+        if (rad_kvf_block(fmt) == 16)
             sc = rad_kvf_e4m3((uint8_t)(k == 2 ? 1 + nxt() % 7 : 0x10 + nxt() % 0x48));
         else
             sc = std::ldexp(1.0f, (int)(nxt() % 30) - 20);
@@ -11588,7 +11588,9 @@ Caches store(const Plugin& pl, const char* what, int kf, int64_t NE, int64_t n, 
     c.f = dalloc((size_t)(NE * eb));
     c.eb = eb;
     if (!dx || !dp || !c.b || !c.f) { ok(what, false, "alloc"); return c; }
-    const char* fs = kf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : "e4m3_ue8m0_32";
+    const char* fs = kf == RAD_KVF_E2M1_E4M3_16 ? "e2m1_e4m3_16" :
+                     kf == RAD_KVF_E2M1_UE8M0_32 ? "e2m1_ue8m0_32" :
+                     kf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : "e4m3_ue8m0_32";
     const int rb = launch(r, { T(dx, RAD_BF16, { NE, n }), T(dp, RAD_I32, { NE }),
                                T(c.b, RAD_BF16, { NE, 1, ratio, n / ratio }) },
                           { PI("M", NE), PI("n", n), PI("block_size", ratio), PS("dtype", "bf16") });
@@ -11630,14 +11632,42 @@ std::vector<int32_t> perm_of(int64_t NE) {
 
 /* attn_sparse_sink at M rows of H heads (one sequence at position P0..), window 128 in blocks of
  * 16, topk of NE compressed entries; `pitch` pads q's rows by 2 elements (the scalar kernel). */
-void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t topk, bool pitch) {
+void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t topk, bool pitch,
+               bool fp4 = false, bool window = false) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_attn_sparse_sink_d512_bf16");
+    const RadKernelInfo* packed = window ? find(pl, "ds41_attn_sparse_sink_d512_packed") : nullptr;
+    if (window && !packed) { ok("ds41 packed window", false, "row absent"); return; }
     const int64_t D = 512, win = 128, bs = 16, NE = 600, P0 = 2000;
     const std::vector<int32_t> perm = perm_of(NE);
-    const Caches c = store(pl, "latent", RAD_KVF_E4M3_E4M3_16, NE, D, ratio, perm);
+    const Caches c = store(pl, "latent", fp4 ? RAD_KVF_E2M1_E4M3_16 : RAD_KVF_E4M3_E4M3_16, NE, D, ratio, perm);
     if (!c.ok) return;
     const int64_t used = win + M - 1, nwbt = (used + bs - 1) / bs;
     std::vector<float> wcv = randv((size_t)(nwbt * bs * D), 1.0f);
+    void* dw = nullptr;
+    if (window) {
+        FIND_ROW_OR_RETURN(writer, pl, "kv_store_ds41_ue8m0_32");
+        const int64_t rows = nwbt * bs;
+        wcv = draw(rows, D, RAD_KVF_E4M3_UE8M0_32);
+        std::vector<int32_t> slots((size_t)rows);
+        std::vector<uint8_t> want((size_t)(rows * 528));
+        for (int64_t i = 0; i < rows; ++i) {
+            slots[i] = (int32_t)i;
+            rad_kvf_pack(RAD_KVF_E4M3_UE8M0_32, wcv.data() + i * D, D, want.data() + i * 528);
+        }
+        auto* src = (uint16_t*)up_bf16(wcv);
+        dw = dalloc(want.size());
+        if (!src || !dw) { ok("ds41 window store", false, "alloc"); return; }
+        auto k = T(src, RAD_BF16, { rows, D / 2 });
+        auto v = T(src + D / 2, RAD_BF16, { rows, D / 2 });
+        k.stride[0] = v.stride[0] = D;
+        const int rc = launch(writer, { k, v, T(up_i32(slots), RAD_I32, { rows }),
+                                        T(dw, RAD_F8E4M3, { nwbt, 1, bs, 528 }) },
+                              { PI("M", rows), PI("block_size", bs), PI("head_dim", D / 2),
+                                PI("n_head_kv", 1), PS("kv_dtype", "e4m3_ue8m0_32") });
+        const bool match = rc == RAD_OK && down_bytes(dw, want.size()) == want;
+        ok("ds41 scaled window store matches host bytes", match, fmt("rc %d", rc));
+        if (!match) return;
+    }
     std::vector<int32_t> wbt((size_t)nwbt);
     for (int64_t i = 0; i < nwbt; ++i) wbt[(size_t)i] = (int32_t)(nwbt - 1 - i);
     std::vector<int32_t> sel((size_t)(M * topk));
@@ -11657,7 +11687,8 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
     void* dpos = up_i32(pos), *dcu = up_i32(cu);
     void* dsk = up_f32(sink), *ob = dalloc((size_t)(M * H * D * 2));
     void* of = dalloc((size_t)(M * H * D * 2));
-    const std::string nm = fmt("ds41 attn E4M3 latent: M %lld, %lld heads, ratio %lld, topk %lld%s",
+    const std::string nm = fmt("ds41 attn %s latent, %s window: M %lld, %lld heads, ratio %lld, topk %lld%s",
+                               fp4 ? "E2M1" : "E4M3", window ? "E4M3" : "bf16",
                                (long long)M, (long long)H, (long long)ratio, (long long)topk,
                                pitch ? ", pitched q" : "");
     if (!dq || !dwc || !ob || !of) { ok(nm.c_str(), false, "alloc"); return; }
@@ -11667,9 +11698,12 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
         std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("window", win),
                                      PI("ratio", ratio), PI("topk", topk), PF("scale", 0.0441941738),
                                      PS("dtype", "bf16") };
-        if (f8) ps.push_back(PS("latent_format", "e4m3_e4m3_16"));
+        if (f8) ps.push_back(PS("latent_format", fp4 ? "e2m1_e4m3_16" : "e4m3_e4m3_16"));
+        const bool use_window = window && f8;
+        if (use_window) ps.push_back(PS("window_format", "e4m3_ue8m0_32"));
         if (chain) ps.push_back(PI("chain", 1));
-        return launch(r, { tq, T(dwc, RAD_BF16, { nwbt, 1, bs, D }), T(dwbt, RAD_I32, { 1, nwbt }),
+        auto wc = use_window ? T(dw, RAD_F8E4M3, { nwbt, 1, bs, 528 }) : T(dwc, RAD_BF16, { nwbt, 1, bs, D });
+        return launch(use_window ? packed : r, { tq, wc, T(dwbt, RAD_I32, { 1, nwbt }),
                            T(dwu, RAD_I32, { 1 }),
                            f8 ? T(cc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
                               : T(cc, RAD_BF16, { NE, 1, ratio, D / ratio }),
@@ -11699,11 +11733,11 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
 }
 
 /* index_score at M rows of H index heads over NE compressed keys. */
-void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600) {
+void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600, bool fp4 = false) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
     const int64_t D = 128, P0 = 2000;
     const std::vector<int32_t> perm = perm_of(NE);
-    const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
+    const Caches c = store(pl, "index keys", fp4 ? RAD_KVF_E2M1_UE8M0_32 : RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
     if (!c.ok) return;
     std::vector<float> q = randv((size_t)(M * H * D), 1.0f), w = randv((size_t)(M * H), 1.0f);
     std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M };
@@ -11712,13 +11746,13 @@ void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t N
     void* dbt = up_i32(perm), *dpos = up_i32(pos);
     void* dcu = up_i32(cu), *sb = dalloc((size_t)(M * NE * 4));
     void* sf = dalloc((size_t)(M * NE * 4));
-    const std::string nm = fmt("ds41 index_score E4M3 keys: M %lld, %lld heads, ratio %lld",
-                               (long long)M, (long long)H, (long long)ratio);
+    const std::string nm = fmt("ds41 index_score %s keys: M %lld, %lld heads, ratio %lld",
+                               fp4 ? "E2M1" : "E4M3", (long long)M, (long long)H, (long long)ratio);
     if (!dq || !dw || !sb || !sf) { ok(nm.c_str(), false, "alloc"); return; }
     auto run = [&](void* kc, void* sc, bool f8, bool chain = false) {
         std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio),
                                      PI("width", NE), PF("wscale", 0.125), PS("dtype", "bf16") };
-        if (f8) ps.push_back(PS("key_format", "e4m3_ue8m0_32"));
+        if (f8) ps.push_back(PS("key_format", fp4 ? "e2m1_ue8m0_32" : "e4m3_ue8m0_32"));
         if (chain) ps.push_back(PI("chain", 1));
         return launch(r, { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
                            f8 ? T(kc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
@@ -11746,6 +11780,22 @@ void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t N
     }
 }
 }  // namespace kvf8
+
+void ds41_packed_kv_cases(const Plugin& pl, bool attn, bool score) {
+    for (int ratio : { 1, 2 }) {
+        if (attn) {
+            kvf8::attn_case(pl, 1, 16, ratio, 512, false, true, true);
+            kvf8::attn_case(pl, 5, 16, ratio, 512, false, true, true);
+            kvf8::attn_case(pl, 64, 16, ratio, 512, false, true, true);
+            kvf8::attn_case(pl, 49, 16, ratio, 512, true, true, false);
+            kvf8::attn_case(pl, 5, 16, ratio, 512, false, false, true);
+        }
+        if (score) {
+            kvf8::score_case(pl, 3, 32, ratio, 2051, true);
+            kvf8::score_case(pl, 64, 32, ratio, 600, true);
+        }
+    }
+}
 
 void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
     for (const int64_t ratio : { (int64_t)1, (int64_t)2 }) {
@@ -39789,6 +39839,8 @@ static void device_phase(const Plugin& pl) {
         const bool es = sel("entry_store_bf16"), at = sel("ds41_attn_sparse_sink_d512_bf16");
         const bool sc = sel("ds41_index_score_d128_bf16");
         if (es || at || sc) au::ds41_fp8_kv_cases(pl, at || es, sc || es);
+        const bool packed = sel("ds41_attn_sparse_sink_d512_packed") || sel("kv_store_ds41_ue8m0_32");
+        if (es || at || sc || packed) au::ds41_packed_kv_cases(pl, packed || es || at, sc || es);
     }
     run_sel_table(pl, {
         { "iota", au::iota_cases }, { "sub_i32", au::sub_i32_cases },

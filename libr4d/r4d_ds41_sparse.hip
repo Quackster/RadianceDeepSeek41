@@ -2332,7 +2332,8 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
     /* Each workgroup keeps eight keys per thread. With at most sixteen
      * chunks the merged row also fits in one workgroup. Use only the
      * existing split scratch, with the usual fallback when unavailable. */
-    const bool reg = t.K == 512 && t.M <= 8 && t.C >= 2048 && t.C <= 16 * kDsChunk &&
+    // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
+    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= 16 * kDsChunk &&
                      (t.ratio == 1 || t.ratio == 2);
     if (reg && t.C <= kDsChunk) {
         DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };

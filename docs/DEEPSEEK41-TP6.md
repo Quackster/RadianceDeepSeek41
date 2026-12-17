@@ -18,6 +18,42 @@ Test dynamic placement separately using the [placement settings](GUIDE.md). Chec
 * Compare `RADIANCE_DS41_QB_NORM=1`, `RADIANCE_DS41_DEDUP_Q=1` and `RADIANCE_DS41_DSP_FUSE=1` against unfused logits and proposals. For coupled verification use spechub with draft coupling enabled and dspark-walk disabled. The optional `RADIANCE_DS41_DSPARK_CAND` override must be even on multiple ranks and between 1 and 32.
 * Use matched seeds for sampled output and compare proposal acceptance by position. Check greedy token IDs, restored prefixes and long-context retrieval. Measure cold prompt throughput separately from decode and exclude prefix reuse.
 
+See the [single-card sparse kernel measurements](DEEPSEEK41-SPARSE.md) for output parity and timing data.
+
+## Matched prefill and verification checks
+
+Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache layout identical between runs. With the optional paths disabled, record the cold baseline and a follow-up request reusing the prefix. Change one option per fresh process. Check that the cold request has zero cached prompt tokens and that the follow-up reused the expected prefix. Record token IDs, prefill time, decode time after the first token and transferred bytes per rank.
+
+| Option | Exercise | Check |
+|---|---|---|
+| `--prefill-map-cold` | Two successive text chunks of at least 2,048 tokens. Change the subject of the second chunk so new experts can be selected. | Compare routes, staged bytes, device reads over the link and total prefill time. |
+| `--prefill-short-first` | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
+| `RADIANCE_DS41_SPLIT_INDEX=1` | Compare 2,048, 4,096 and 8,192 rows against an ineligible uneven height. | Check selected positions after the gather and rank participation, including ranks 4 and 5. |
+| `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at exact TP6. | Compare selected IDs and weights after removing rank padding. |
+| `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including both gathers. |
+
+## Packed KV cache
+
+Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer TP6 model (512 latent columns and 128 index columns), set `RADIANCE_DS41_PACK_KV` before loading. Start with a fresh cache whenever the layout changes.
+
+| Setting | Global latent row | Index row | Sliding window row, including DSpark |
+|---|---|---|---|
+| Unset or `0` | E4M3, 544 bytes | E4M3, 144 bytes | BF16, 1,024 bytes |
+| `global` | E2M1, 288 bytes | E2M1, 80 bytes | BF16, 1,024 bytes |
+| `window` | E4M3, 544 bytes | E4M3, 144 bytes | E4M3, 528 bytes |
+| `1` | E2M1, 288 bytes | E2M1, 80 bytes | E4M3, 528 bytes |
+
+The row sizes include block scales and padding. The global and index kernels unpack FP4 codes on read. Packed windows use a temporary BF16 view of the referenced rows, capped at 80 MiB of scratch per call. Measure resident expert counts and transfer volume alongside cache capacity because the runtime can lend idle cache pages to experts.
+
+Run `deepseek41_test` for graph declarations and `ref_test` for host packing. Run these device comparisons from the build directory with a matching gfx1201 plugin.
+
+```sh
+for row in ds41_index_topk ds41_index_score_d128_bf16 ds41_attn_sparse_sink_d512_packed
+do
+    bin/r4d_selftest radiance_home/kernels/libr4d.so --case "$row" || exit 1
+done
+```
+
 ## Scope
 
-This branch does not implement adaptive 2/3/5-position drafting, inline context projection, full-vocabulary sampled correction, custom six-card peer exchange, calibrated row retirement, or a new packed FP4 cache. With FP8 cache selection, compressed latent and index entries use E4M3 storage and sliding windows use BF16. The model's precision round trip and the physical allocation are separate.
+Adaptive 2/3/5-position drafting, inline context projection, full-vocabulary sampled correction, custom six-card peer exchange and calibrated row retirement remain outside this port.
