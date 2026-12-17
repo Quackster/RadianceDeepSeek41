@@ -13,6 +13,7 @@
 #include "rad_plugin.h"
 #include "rad_encoding.h"
 #include "r4d_iqr.h"
+#include "r4d_moe_iqr_shape.h"
 #include "r4d_hsimd.h"
 #include "r4d_fp8_frag.h"
 
@@ -270,6 +271,37 @@ const Case kForms[] = {
 
 TEST(iqr_relayout_every_form_matches_the_header_and_inverts) {
     for (const Case& c : kForms) check_form(c, 512, 384);
+}
+
+TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
+    using r4d_iqr::moe_parts_fit;
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 24, 6));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 384, 6));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 385, 6));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 24, 4));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 1024, 24, 6));
+    CHECK(!moe_parts_fit(4608, 2048, 2, 512, 24, 6));
+    CHECK(!moe_parts_fit(4096 + 16, 5120, 2, 512, 24, 6));
+    CHECK(moe_parts_fit(4096, 2048, 2, 512, 512, 8));
+    /* Nine full runs, including the fifth whose middle is the part boundary. */
+    check_form({ kTrellisMad, 1, 1, 15, true, 512 }, 4608, 5120);
+}
+
+TEST(iqr_moe_low_rate_packed_map_scope) {
+    using r4d_iqr::low_pack_form;
+    using r4d_iqr::low_pack_shape;
+    CHECK(low_pack_form(1, 15));
+    CHECK(low_pack_form(2, 15));
+    CHECK(low_pack_form(2, 16));
+    CHECK(!low_pack_form(1, 16));
+    CHECK(!low_pack_form(3, 16));
+    CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
+    CHECK(low_pack_shape(5120, 2304, 1, 36, 6, 6 * 8192));
+    CHECK(!low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096 - 1));
+    CHECK(!low_pack_shape(4608, 5120, 2, 65, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 1, 24, 6, 6 * 4096));
+    CHECK(!low_pack_shape(5120, 2304, 1, 36, 4, 6 * 8192));
+    CHECK(!low_pack_shape(5120, 2560, 1, 36, 6, 6 * 8192));
 }
 
 /* The trellis tile at every CPU level this host has: each level's vector unpack, transpose and
