@@ -1117,10 +1117,10 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
     m.custom_split = split_given;
     const char* rates = std::getenv("RADIANCE_DS41_EXPERT_RATES");
     const char* order = std::getenv("RADIANCE_DS41_EXPERT_ORDER");
-    if (rates && !std::strcmp(rates, "1") && order && *order) {
+    if ((!rates || !std::strcmp(rates, "1")) && order && *order) {
         // The 1214 cook emits a little-endian int32 matrix, one permutation
         // per trunk layer. Validate it in full before declaring any experts.
-        if (c.n_layer != 40 || c.n_expert != 384 || world != 6 || split_given)
+        if (c.n_layer != 40 || c.n_expert != 384 || split_given)
             return RAD_E_UNSUPPORTED;
         std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(order, "rb"), std::fclose);
         if (!file) return RAD_E_IO;
@@ -1515,7 +1515,19 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
     auto& nm = m.nm;
     const auto& g = m.g;
     const char* opt = std::getenv("RADIANCE_DS41_EXPERT_RATES");
-    const bool enabled = opt && !std::strcmp(opt, "1");
+    // Inspect checkpoint metadata before choosing a producer. Trunk and draft
+    // may have different encodings. Probe the same checkpoint ID on every rank.
+    bool enabled = opt && !std::strcmp(opt, "1");
+    if (!opt && !cfg.calib && (draft || !m.custom_split)) {
+        RadEncoding enc{};
+        if (weight_enc(b, nm.f("blk.%d.ffn_gate_up_exps.0.weight", l), &enc)) {
+            const auto* codes = rad_enc_plane(&enc, "codes");
+            enabled = rad_enc_is(&enc, "trellis") ||
+                      (rad_enc_is(&enc, "affine") && codes &&
+                       (codes->dtype == RAD_FP4E2M1 || codes->dtype == RAD_I8));
+        }
+        if (!draft && !m.trunk_order.empty()) enabled = true;
+    }
     if (enabled) {
         if (!draft && m.custom_split) return RAD_E_UNSUPPORTED;
         if (cfg.calib) return RAD_E_UNSUPPORTED;
@@ -2065,8 +2077,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * blk.{n_layer}.. ) beside DeepSeek-V4.1-Flash-1017's `dspark.*` keys; the published UD GGUFs carry the
  * keys but no stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a
  * GGUF trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0
- * experts) by an external tool, so they arrive here as any GGUF weight does. MXFP4 routed experts need
- * RADIANCE_DS41_EXPERT_RATES=1. Unsupported dense formats are refused by name, with
+ * experts) by an external tool, so they arrive here as any GGUF weight does. MXFP4 routed experts are detected
+ * from the checkpoint. Unsupported dense formats are refused by name, with
  * `num-speculative-tokens: 0` as the way to serve the model without them. */
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
@@ -2666,21 +2678,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
-    // Explicit Inlet9 ABI. Avoid falling back to a wider layout on a packed allocation.
-    if (const char* pack = std::getenv("RADIANCE_DS41_PACK_KV")) {
-        if (std::strcmp(pack, "0")) {
-            if (ctx->kv_dtype != RAD_F8E4M3 || m.c.head_dim != 512 || m.c.idim != 128 ||
-                m.c.n_layer != 40 || ctx->world_size != 6) return RAD_E_UNSUPPORTED;
-            const bool both = !std::strcmp(pack, "1");
-            m.packed_window = both || !std::strcmp(pack, "window");
-            if (both || !std::strcmp(pack, "global")) {
-                m.lat_kvf = RAD_KVF_E2M1_E4M3_16;
-                m.idx_kvf = RAD_KVF_E2M1_UE8M0_32;
-            } else if (!m.packed_window) return RAD_E_INVAL;
-            rad_note(b, "DS41 packed KV v1, row bytes latent=%lld index=%lld window=%lld",
-                     (long long)rad_kvf_bytes(m.lat_kvf,512), (long long)rad_kvf_bytes(m.idx_kvf,128),
-                     (long long)(m.packed_window ? 528 : 1024));
-        }
+    // Cache row formats depend on the head dimensions, independent of sharding.
+    const bool packed_layout = ctx->kv_dtype == RAD_F8E4M3 && m.c.head_dim == 512 &&
+                               m.c.idim == 128 && m.c.n_layer == 40;
+    const char* pack = std::getenv("RADIANCE_DS41_PACK_KV");
+    if (!pack && packed_layout) pack = "1";
+    if (pack && std::strcmp(pack, "0")) {
+        if (!packed_layout) return RAD_E_UNSUPPORTED;
+        const bool both = !std::strcmp(pack, "1");
+        m.packed_window = both || !std::strcmp(pack, "window");
+        if (both || !std::strcmp(pack, "global")) {
+            m.lat_kvf = RAD_KVF_E2M1_E4M3_16;
+            m.idx_kvf = RAD_KVF_E2M1_UE8M0_32;
+        } else if (!m.packed_window) return RAD_E_INVAL;
+        rad_note(b, "DS41 packed KV v1, row bytes latent=%lld index=%lld window=%lld",
+                 (long long)rad_kvf_bytes(m.lat_kvf,512), (long long)rad_kvf_bytes(m.idx_kvf,128),
+                 (long long)(m.packed_window ? 528 : 1024));
     }
     m.trim = step_trims;
     if (const char* value = std::getenv("RADIANCE_DS41_QB_NORM")) m.fuse_qb = !std::strcmp(value, "1");

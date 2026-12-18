@@ -375,7 +375,7 @@ struct Ds41Option {
     const char* name;
     bool set = std::getenv(name) != nullptr;
     std::string old = set ? std::getenv(name) : "";
-    Ds41Option(const char* key, const char* value) : name(key) { setenv(name, value, 1); }
+    Ds41Option(const char* key, const char* value) : name(key) { if (value) setenv(name, value, 1); else unsetenv(name); }
     ~Ds41Option() { if (set) setenv(name, old.c_str(), 1); else unsetenv(name); }
 };
 }  /* namespace */
@@ -384,9 +384,8 @@ TEST(ds41_trunk_order_checks_every_layer_and_rejects_malformed_files) {
     radtest::TempDir dir("ds41_order");
     REQUIRE(dir.ok());
     const std::string path = dir / "order";
-    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", "1");
+    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", nullptr);
     Ds41Option order("RADIANCE_DS41_EXPERT_ORDER", path.c_str());
-    const auto ctx = ds41_ctx(RAD_F8E4M3, 0, 6);
     Ds41Meta dm(2, false, false, 40);
     dm.meta.n_expert = 384;
     for (size_t i = 0; i < dm.k.size(); ++i) {
@@ -407,10 +406,13 @@ TEST(ds41_trunk_order_checks_every_layer_and_rejects_malformed_files) {
         const size_t n = std::fwrite(bytes.data(), 1, bytes.size(), f);
         REQUIRE_EQ(std::fclose(f), 0);
         REQUIRE_EQ(n, bytes.size());
-        deepseek41::Model m{};
-        REQUIRE_EQ(deepseek41::read_cfg(m.c, &dm.meta), RAD_OK);
-        CHECK_EQ(deepseek41::geometry(m, &ctx), rc);
-        if (rc == RAD_OK) CHECK(m.trunk_order == expected);
+        for (int world : {2, 4, 6}) {
+            const auto ctx = ds41_ctx(RAD_F8E4M3, 0, world);
+            deepseek41::Model m{};
+            REQUIRE_EQ(deepseek41::read_cfg(m.c, &dm.meta), RAD_OK);
+            CHECK_EQ(deepseek41::geometry(m, &ctx), rc);
+            if (rc == RAD_OK) CHECK(m.trunk_order == expected);
+        }
     };
     check(RAD_OK);
     bytes.push_back(0);
@@ -425,37 +427,42 @@ TEST(ds41_trunk_order_checks_every_layer_and_rejects_malformed_files) {
     check(RAD_E_IO);
 }
 
-TEST(ds41_tp6_packed_cache_declares_separate_row_widths) {
+TEST(ds41_packed_cache_declares_separate_row_widths) {
     struct Env {
         const char* key = "RADIANCE_DS41_PACK_KV";
         bool existed = std::getenv(key) != nullptr;
         std::string old = existed ? std::getenv(key) : "";
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
-    setenv(env.key, "1", 1);
-    Ds41Meta dm(2, false, true, 40, false, 3, 5);
-    RadBuilder b;
-    b.kv_block = 2;
-    ds41_encs(b);
-    auto c = ds41_ctx(RAD_F8E4M3, 0, 6);
-    c.max_spec = 5;
-    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
-    std::map<std::string, const RecKV*> groups;
-    for (const auto& g : b.kv_groups) groups[g.name] = &g;
-    for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
-        REQUIRE(groups.count(key));
-        CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+    unsetenv(env.key);
+    for (int world : {2, 4, 6}) {
+        Ds41Meta dm(2, false, true, 40, false, 3, 5);
+        dm.meta.n_expert = 384;
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "384";
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        auto c = ds41_ctx(RAD_F8E4M3, 0, world);
+        c.max_spec = 5;
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        std::map<std::string, const RecKV*> groups;
+        for (const auto& g : b.kv_groups) groups[g.name] = &g;
+        for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
+            REQUIRE(groups.count(key));
+            CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+        }
+        CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
+        CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
+        CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
+        CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
+        int count = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == "attn_sparse_sink_packed") ++count;
+            CHECK(o.op != "attn_sparse_sink");
+        }
+        CHECK(count >= 43);
     }
-    CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
-    CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
-    CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
-    CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
-    int count = 0;
-    for (const auto& o : b.ops) {
-        if (o.op == "attn_sparse_sink_packed") ++count;
-        CHECK(o.op != "attn_sparse_sink");
-    }
-    CHECK(count >= 43);
 }
 
 static RadEncoding ds41_trellis(int bits) {
@@ -478,7 +485,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         std::string old = existed ? std::getenv(key) : "";
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
-    setenv(env.key, "1", 1);
+    unsetenv(env.key);
     Ds41Option order("RADIANCE_DS41_EXPERT_ORDER", "");
     for (int world : { 2, 4, 6 }) for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
         // Each rate gets an even number per rank, including the smaller TP6 fixture.
@@ -533,7 +540,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
 }
 
 TEST(ds41_tp6_uneven_draft_shards_preserve_checkpoint_ids_independently_of_trunk) {
-    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", "1");
+    Ds41Option enabled("RADIANCE_DS41_EXPERT_RATES", nullptr);
     // The 1214 drafter has 128 experts split 22/22/22/22/20/20. Give every
     // stage its own rates, independently of the 384-expert trunk.
     auto promoted = [](int stage, int id) {
