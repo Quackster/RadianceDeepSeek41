@@ -44,6 +44,115 @@ __global__ __launch_bounds__(64) void propose(
     if (CH::on) r4d_chain_done();
 }
 
+// Keep every ordered floating-point operation of the reference proposal.
+// Parallelize the eight independent exponentials and divisions around the
+// two fixed-order sums. Keep runtime-indexed arrays out of private scratch.
+struct DspProposal {
+    RadMtpCoupleState state;
+    int32_t ids[8], live_ids[8];
+    float logits[8], live_logits[8];
+    double weights[8], probability[8], denom;
+    float top;
+    int live;
+};
+__device__ __forceinline__ void dsp_prep(DspProposal& b, const RadMtpCoupleDraw& draw, int32_t card,
+                                         int round, int64_t vocab) {
+    auto& s = b.state;
+    s.draw = draw;
+    s.pos = 0;
+    s.status = 0;
+    s.round = round;
+    s.x = b.ids[0];
+    s.count = 0;
+    s.nkids = 0;
+    s.scheme = 0;
+    s.blk = 0;
+    s.pad_ = 0;
+    for (int j = 0; j < 8; ++j) {
+        s.ids[j] = -1;
+        s.q[j] = 0.;
+    }
+    b.live = 0;
+    if ((draw.mode & 0xffu) != 1) return;
+    s.status = -1;
+    if (draw.card != card) return;
+    int n = 0;
+    float top = -INFINITY;
+    for (int j = 0; j < 8; ++j) {
+        const int id = b.ids[j];
+        if (id < 0) continue;
+        const float v = b.logits[j];
+        if (id >= vocab || v != v || v == INFINITY) return;
+        if (v == -INFINITY) continue;
+        for (int k = 0; k < n; ++k)
+            if (b.live_ids[k] == id) return;
+        b.live_ids[n] = id;
+        b.live_logits[n++] = v;
+        if (v > top) top = v;
+    }
+    b.live = n;
+    b.top = top;
+}
+__device__ __forceinline__ void dsp_normalize(DspProposal& b) {
+    double sum = 0.;
+    for (int j = 0; j < b.live; ++j)
+        sum += b.weights[j];
+    b.denom = sum;
+}
+__device__ __forceinline__ void dsp_choose(DspProposal& b) {
+    auto& s = b.state;
+    for (int j = 0; j < b.live; ++j) {
+        const double q = b.probability[j];
+        if (q > 0.) {
+            s.ids[s.count] = b.live_ids[j];
+            s.q[s.count++] = q;
+        }
+    }
+    if (s.count > 0) {
+        const double u =
+            rad_spechub_uniform(s.draw.seed, s.draw.base, RAD_MTP_COUPLE_KEY_DRAFT + uint64_t(s.round));
+        s.x = s.ids[rad_mtp_couple_pick(s, u)];
+        s.status = 1;
+    }
+}
+template <class CH>
+__global__ __launch_bounds__(64) void proposal_wave(int32_t* idx, const float* val, const int32_t* card,
+                                                    const uint32_t* draw, uint32_t* state, int64_t M,
+                                                    int64_t vocab, int64_t ld_idx, int64_t ld_val,
+                                                    int64_t ld_draw, int64_t st_round, int64_t st_row,
+                                                    int round, float q_temp, int32_t* tokens,
+                                                    int32_t* prev, int64_t ld_tok, int64_t ld_prev) {
+    if (CH::on) r4d_chain_wait();
+    const unsigned t = threadIdx.x;
+    __shared__ DspProposal b;
+    if (t < 8) {
+        const float value = val[t];
+        const auto mode = reinterpret_cast<const RadMtpCoupleDraw*>(draw)->mode;
+        q_temp = rad_mtp_couple_eff_temp(mode, q_temp);
+        b.ids[t] = idx[t];
+        b.logits[t] = q_temp == 1.f ? value : value / q_temp;
+    }
+    __syncthreads();
+    if (t == 0) dsp_prep(b, *reinterpret_cast<const RadMtpCoupleDraw*>(draw), *card, round, vocab);
+    __syncthreads();
+    if (t < (unsigned)b.live) b.weights[t] = ::exp((double)b.live_logits[t] - b.top);
+    __syncthreads();
+    if (t == 0) dsp_normalize(b);
+    __syncthreads();
+    if (t < (unsigned)b.live) b.probability[t] = b.weights[t] / b.denom;
+    __syncthreads();
+    if (t == 0) {
+        dsp_choose(b);
+        if (b.state.status == 1) idx[0] = b.state.x;
+        if (tokens) *tokens = b.state.x;
+        if (prev) *prev = b.state.x;
+    }
+    __syncthreads();
+    for (unsigned j = t; j < RAD_MTP_COUPLE_STATE_WORDS; j += 64)
+        state[(round - 1) * st_round + j] = reinterpret_cast<const uint32_t*>(&b.state)[j];
+    if (CH::on) r4d_chain_done();
+}
+
 /* One workgroup a row, 128 threads. The weight and residual planes are in LDS: 16 KiB of FP64 at
  * n_cand 1024. */
 constexpr int kThreads = 128;
@@ -635,6 +744,12 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     const int rc = rad_mtp_couple_propose_args(a, &c);
     if (rc != RAD_OK) return rc;
     const bool ch = spechub_chain(a);
+    if (c.M == 1) {
+        return R4D_EMIT(stream, (ch ? proposal_wave<r4dchain> : proposal_wave<R4dUnchained>), dim3(1),
+                        dim3(64), 0, c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab, c.ld_idx,
+                        c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round, c.q_temp, c.tokens, c.prev,
+                        c.ld_tok, c.ld_prev);
+    }
     return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
                     dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0,
                     c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
