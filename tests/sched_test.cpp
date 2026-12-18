@@ -817,6 +817,26 @@ TEST(linear_tail_margin_checkpoints_before_the_edited_suffix) {
     }
 }
 
+TEST(linear_tail_margin_tracks_short_intervals_and_keeps_periodic_snapshots) {
+    TailFixture f;
+    f.cfg.checkpoint_interval = f.pc.interval = 8192;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    auto r = f.request(17789, 1);
+    int64_t ck = -1;
+    for (int start : {0, 8192}) {
+        CHECK_EQ(f.sch.plan_chunk(start, 17789, 8192, &ck, 0, r.get()), 8192);
+        CHECK_EQ(ck, start + 8192);
+    }
+    CHECK_EQ(f.sch.plan_chunk(16384, 17789, 8192, &ck, 0, r.get()), 1328);
+    CHECK_EQ(ck, 17712);
+    for (int end : {8192 + 319, 8192 + 320, 8192 + 335}) {
+        auto chat = f.request(end + 8, 1);
+        chat->history_end = end;
+        f.sch.plan_chunk(8192, end + 8, 8192, &ck, 0, chat.get());
+        CHECK_EQ(ck, end < 8512 ? -1 : 8448);
+    }
+}
+
 TEST(linear_tail_margin_is_opt_in_and_respects_the_resume_policy) {
     for (int mode = 0; mode < 6; ++mode) {
         TailFixture f;

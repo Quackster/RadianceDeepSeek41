@@ -1725,8 +1725,12 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             !geo_.window_ckpt && geo_.quantum == 16 && I >= 8192 && geo_.span == 1 &&
             cfg_.prefill_span == 1 && keep_at <= 0 && r && !r->media &&
             !r->score && !r->embed && r->output.empty() && edit_end <= n_target &&
-            n_target == (int64_t)r->prompt.size() && edit_end % I >= 2112)
-            editable = (edit_end - 64) / geo_.quantum * geo_.quantum;
+            n_target == (int64_t)r->prompt.size() && edit_end >= 2112) {
+            // Keep the original minimum prompt size. On shorter intervals a
+            // fixed 2048-token gap would suppress one in four 8K tails.
+            const int64_t cut = (edit_end - 64) / geo_.quantum * geo_.quantum;
+            if (cut % I >= std::min<int64_t>(2048, I / 32)) editable = cut;
+        }
         const int64_t hist = editable > 0 ? editable :
                              chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
