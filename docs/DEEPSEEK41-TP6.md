@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-# DeepSeek V4.1 Flash inference
-=======
 # DeepSeek V4.1 Flash across tensor-parallel widths
->>>>>>> e2786089 (docs: record the TP4 unlock measurements and rank-general scope)
 
 These are experimental paths. Start with the default graph and a known-good checkpoint. Set environment variables consistently across all ranks before loading. Rebuild the graph after changing any switch.
 
@@ -36,19 +32,25 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at TP2, TP4 and TP6. | Compare selected IDs and weights after removing rank padding. |
 | `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including the native gather and both pitched copies. |
 
-## Reusing prompts shorter than the checkpoint interval
+## Reusing shared text prefixes
 
-For a chat workload that repeatedly edits a short suffix, try `--prefill-tail-64` with `--prefix-resume nearest`. The option defaults off. On a 16-token linear-state grid with an interval of at least 8,192 and no spanning, it places a checkpoint 64 to 79 tokens before the end of chat history (before the generation prompt), or before the end of a plain text prompt. At least 2,048 tokens must remain between the preceding interval boundary and the checkpoint. It uses the existing snapshot and restore mechanism, including its window and prefix checks.
+For a chat workload that repeatedly edits a short suffix, try `--prefill-tail-64` with `--prefix-resume nearest`. The option defaults off. On a 16-token linear-state grid with an interval of at least 8,192 and no spanning, it places a checkpoint 64 to 79 tokens before the end of chat history (before the generation prompt), or before the end of a plain text prompt. The history or plain prompt must be at least 2,112 tokens long. The aligned checkpoint must be at least one thirty-second of an interval past the previous boundary, capped at 2,048 tokens. It uses the existing snapshot and restore mechanism, including its window and prefix checks.
 
 This can add a prefill step and consume a snapshot slot. Compare the first request and follow-ups with identical shared prefixes. On a 65,536-token interval, a 19,005-token prompt with an eight-token generation suffix checkpoints at 18,928. A 68,001-token prompt with the same suffix keeps the 65,536 snapshot and adds one at 67,920.
 
+For prompts that share about 9,100 tokens and then diverge, use `--checkpoint-interval 8192 --prefill-tail-64 --prefix-resume nearest` with `--max-num-batched-tokens 8192`. Keep prefix caching and tail snapshots enabled. An 8,192-token interval allows a snapshot at 8,192 even if the next turn changes the rest of the prompt. A 17,789-token plain prompt can also leave a snapshot at 17,712, so an exact repeat processes only 77 tokens. A cache hit requires matching tokens, retained pages and a compatible state snapshot. Simultaneous cold requests can still compute the same prefix. More frequent snapshots cost host memory and extra copies.
+
+## Reusing image embeddings
+
+For repeated images in DeepSeek chat or tool histories, build with OpenSSL Crypto available and set `RADIANCE_DS41_VISION_MIB=1024` before starting the server. The value sets a per-model host memory ceiling in MiB from 1 through 1,024. An unset or invalid value disables reuse. Builds without Crypto always bypass the cache. The server retains at most 128 single-grid images per model, including their transformed pixels and embeddings. Entries expire after 30 minutes without a hit and are removed on access or model destruction. Budget for this memory separately from KV. The optional server setting `--keep-alive-timeout 30` keeps idle sockets open for 30 seconds.
+
+Reuse requires matching transformed pixels, image layout, encoder, model request, endpoint, peer and identity fields. A stable session label such as `X-Session-Id` permits a reconnect. The first matching assistant tool call and tool result with a long call ID can also identify a conversation across sockets. Without either signal the cache is scoped to the connection. Adapter and control-vector requests bypass reuse.
+
+Session and tool identifiers are client-supplied continuity hints. Keep authenticated identities separate at a trusted proxy. Clients with identical credentials, identity fields, conversation scope and pixels can observe reuse through timing. Leave reuse disabled where that is unacceptable. To check a deployment, repeat an image on a fresh connection with a stable session, then change the tenant or image. Only the matching request should skip encoding.
+
 ## Packed KV cache
 
-<<<<<<< HEAD
 Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer model (512 latent columns and 128 index columns), both caches use packed rows by default. The table shows the existing `RADIANCE_DS41_PACK_KV` overrides. Start with a fresh cache whenever the layout changes.
-=======
-Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer model (512 latent columns and 128 index columns), set `RADIANCE_DS41_PACK_KV` before loading. Start with a fresh cache whenever the layout changes.
->>>>>>> e2786089 (docs: record the TP4 unlock measurements and rank-general scope)
 
 | Setting | Global latent row | Index row | Sliding window row, including DSpark |
 |---|---|---|---|
