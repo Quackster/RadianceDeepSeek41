@@ -68,6 +68,8 @@ For a 128-token packed window and 512 selected compressed keys, verification can
 
 A single draft row uses cooperative proposal sampling with the existing temperature and ordered FP64 sums. The top-eight selector handles up to 65,536 columns per shard and the short merge handles up to eight shards. Wider inputs use the general kernels.
 
+For a single coupled traversal of up to six rows with a sharded vocabulary, the sampler gathers 32 candidates per rank when every row requests top-k from 2 through 32. The normal candidate width stays available for logprobs, additional filters and larger or unrestricted top-k. The compact path uses the same draw and verification operators. At a width of 682, six rows and six ranks, the gathered plane shrinks from 196,416 bytes to 9,216 bytes.
+
 The updated host tests cover TP2, TP4 and TP6 with automatic expert detection and cache selection. Run the packed attention check above and the following check on gfx1201 before relying on the new kernels. The added device cases cover both chain modes, 16/24/48 local heads and a 129,280-token vocabulary split across 2/4/6/8 ranks.
 
 ```sh
