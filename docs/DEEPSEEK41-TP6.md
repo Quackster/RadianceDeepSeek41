@@ -1,12 +1,12 @@
-# DeepSeek V4.1 Flash on six ranks
+# DeepSeek V4.1 Flash inference
 
 These are experimental paths. Start with the default graph and a known-good checkpoint. Set environment variables consistently across all ranks before loading. Rebuild the graph after changing any switch.
 
 ## Expert placement
 
-Set `RADIANCE_DS41_EXPERT_RATES=1` to probe mixed trellis weights and enable quantised expert inputs on a BF16 residual stream. The target and DSpark can have different rate distributions. Keep the original checkpoint IDs for all experts. Grouping must move router rows and correction vectors together, including vision corrections. Avoid custom expert splits on this path.
+The loader probes trunk and draft expert encodings independently. Trellis, affine INT8 and MXFP4 experts select quantised inputs on a BF16 residual stream automatically for ordinary splits outside calibration. The existing `RADIANCE_DS41_EXPERT_RATES` override remains available for compatibility. The target and DSpark can have different rate distributions. Keep the original checkpoint IDs for all experts. Grouping must move router rows and correction vectors together, including vision corrections. Avoid custom expert splits on this path.
 
-For the 40-layer, 384-expert trunk on six ranks, `RADIANCE_DS41_EXPERT_ORDER` can name a binary file containing 40 consecutive rows of 384 little-endian 32-bit integers. Each row lists the original expert IDs in placement order and must be a permutation of 0 through 383. The mapping applies to the trunk only. The file carries no model identifier, so verify that the calibration matches your checkpoint.
+For the 40-layer, 384-expert trunk, `RADIANCE_DS41_EXPERT_ORDER` can name a binary file containing 40 consecutive rows of 384 little-endian 32-bit integers. Each row lists the original expert IDs in placement order and must be a permutation of 0 through 383. The mapping applies to the trunk only. The file carries no model identifier, so verify that the calibration matches your checkpoint.
 
 Test dynamic placement separately using the [placement settings](GUIDE.md). Check resident counts, transfers, cache borrowing and return under sustained prefill, single-stream decode and a second request arriving mid-generation.
 
@@ -40,14 +40,14 @@ This can add a prefill step and consume a snapshot slot. Compare the first reque
 
 ## Packed KV cache
 
-Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer TP6 model (512 latent columns and 128 index columns), set `RADIANCE_DS41_PACK_KV` before loading. Start with a fresh cache whenever the layout changes.
+Use matching builds of the architecture plugin and libr4d. With `--kv-cache-dtype fp8` on the 40-layer model (512 latent columns and 128 index columns), both caches use packed rows by default. The table shows the existing `RADIANCE_DS41_PACK_KV` overrides. Start with a fresh cache whenever the layout changes.
 
 | Setting | Global latent row | Index row | Sliding window row, including DSpark |
 |---|---|---|---|
-| Unset or `0` | E4M3, 544 bytes | E4M3, 144 bytes | BF16, 1,024 bytes |
+| `0` | E4M3, 544 bytes | E4M3, 144 bytes | BF16, 1,024 bytes |
 | `global` | E2M1, 288 bytes | E2M1, 80 bytes | BF16, 1,024 bytes |
 | `window` | E4M3, 544 bytes | E4M3, 144 bytes | E4M3, 528 bytes |
-| `1` | E2M1, 288 bytes | E2M1, 80 bytes | E4M3, 528 bytes |
+| Unset or `1` | E2M1, 288 bytes | E2M1, 80 bytes | E4M3, 528 bytes |
 
 The row sizes include block scales and padding. The global and index kernels unpack FP4 codes on read. Packed windows use a temporary BF16 view of the referenced rows, capped at 80 MiB of scratch per call. Measure resident expert counts and transfer volume alongside cache capacity because the runtime can lend idle cache pages to experts.
 
@@ -60,11 +60,25 @@ do
 done
 ```
 
+## Verification and drafting
+
+One sequence with a seed and five proposals produces six verification rows on every participating rank. The paired BF16 router, U6 trellis projection and wave-local Hadamard quantizer select compatible tensors directly. The U6 projection starts decoding immutable weights before waiting for input activations. The decoder context gives its former tail padding an explicit zero value for replay.
+
+For a 128-token packed window and 512 selected compressed keys, verification can stage key vectors while computing local scores. Each group handles up to 16 local heads. The first group alone writes the shared value stage. The launch checks the cache layout, strides, even head count and scratch capacity. Other shapes keep the previous attention implementation.
+
+A single draft row uses cooperative proposal sampling with the existing temperature and ordered FP64 sums. The top-eight selector handles up to 65,536 columns per shard and the short merge handles up to eight shards. Wider inputs use the general kernels.
+
+The updated host tests cover TP2, TP4 and TP6 with automatic expert detection and cache selection. Run the packed attention check above and the following check on gfx1201 before relying on the new kernels. The added device cases cover both chain modes, 16/24/48 local heads and a 129,280-token vocabulary split across 2/4/6/8 ranks.
+
+```sh
+bin/r4d_selftest radiance_home/kernels/libgeneric.so --case rowtopk_f32
+```
+
 ## Scope
 
 Adaptive 2/3/5-position drafting, inline context projection, full-vocabulary sampled correction, custom six-card peer exchange and calibrated row retirement remain outside this port.
 
-## Six-card integration checks
+## Six-card integration checks on the earlier revision
 
 The combined branch at `5eb7e348` built for gfx1201 with the architecture plugin, libr4d, libgeneric, libref, libavx and spechub. Keep libgeneric alongside libr4d when running the self-test. The three filter runs in this guide passed 132 checks in total, including the revised small-width top-k dispatch.
 
@@ -87,9 +101,9 @@ The six-card PCN comparison checked capture and repeated replay, including the 3
 
 ## Other tensor parallel widths
 
-The mixed-rate switch alone supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 69,094 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. Full checkpoint performance at these widths remains unmeasured.
+The loader supports automatic ordering. Host tests check expert IDs, router and correction permutations, trunk and draft declarations across TP2, TP4 and TP6. The DeepSeek suite passed 72,133 checks over 32 cases. The TP2 and TP4 fixture uses 384 synthetic experts with equal rate groups. Full checkpoint performance at these widths remains unmeasured.
 
-The calibrated order file, packed KV, row-sharded routing, fast adaptation and early promotion currently require six ranks. The last two are coupled through the planner. Separately, the low-rate packed and short-run IQR paths check for at most 64 experts per projection group. Smaller cohorts can still qualify at lower TP. The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives.
+The older row-sharded routing, fast adaptation and early promotion currently require six ranks. The last two are coupled through the planner. Separately, the low-rate packed and short-run IQR paths check for at most 64 experts per projection group. Smaller cohorts can still qualify at lower TP. The verification projection and distributed index paths already support exact TP4. Fused PCN uses separate rank-specific collectives.
 
 ## Full-model follow-up
 

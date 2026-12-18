@@ -3737,6 +3737,56 @@ static void rowtopk_shard_case(const Plugin& pl) {
     ok("rowtopk_merge matches an unsharded top-R", bad == 0, bad ? first : "");
 }
 
+// Exercise a partial last tile, a second wave of tile winners and ties across
+// uneven shard boundaries. Place the largest score at the end of every shard.
+static void proposal_top8_case(const Plugin& pl) {
+    if (!sel("rowtopk_f32") && !sel("rowtopk_merge")) return;
+    const auto* local = find(pl, "rowtopk_f32");
+    const auto* merge = find(pl, "rowtopk_merge");
+    if (!local || !merge) { ok("rowtopk_f32", false, "missing row"); return; }
+    constexpr int R = 8, N = 129280;
+    for (int world : {2, 4, 6, 8}) {
+        void* x = dalloc((N / world + 1) * sizeof(float));
+        void* idx = dalloc(R * sizeof(int32_t));
+        void* val = dalloc(R * sizeof(float));
+        void* pairs = dalloc(world * R * 2 * sizeof(float));
+        if (!x || !idx || !val || !pairs) { ok("rowtopk_f32", false, "allocation"); return; }
+        std::vector<float> scores(N);
+        std::vector<int> ids(N);
+        for (int i = 0; i < N; ++i) { scores[i] = float((i * 37) % 97); ids[i] = i; }
+        for (int rank = 0; rank < world; ++rank) {
+            const int off = rank * N / world, n = (rank + 1) * N / world - off;
+            scores[off + n - 1] = 100.f;
+            st_memcpy(x, scores.data() + off, n * sizeof(float), hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = { T(x, RAD_F32, {1,n}), T(idx, RAD_I32, {1,R}),
+                T(val, RAD_F32, {1,R}), T((float*)pairs + rank * R * 2, RAD_F32, {1,R,2}) };
+            std::vector<RadParam> ps = { PI("M",1), PI("N",n), PI("R",R),
+                                         PI("vocab_off",off), PS("dtype","f32") };
+            run_case(local, ts, ps);
+        }
+        std::partial_sort(ids.begin(), ids.begin()+R, ids.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        for (int chain : {0, 1}) {
+            std::vector<RadTensor> ts = { T(pairs, RAD_F32, {1,world*R,2}),
+                                         T(idx, RAD_I32, {1,R}), T(val, RAD_F32, {1,R}) };
+            std::vector<RadParam> ps = { PI("M",1), PI("R",R), PI("world_size",world),
+                                         PI("chain",chain), PS("dtype","f32") };
+            st_memset(idx, 0xff, R * sizeof(int32_t));
+            run_case(merge, ts, ps);
+            int32_t got[R];
+            float values[R];
+            st_memcpy(got, idx, sizeof got, hipMemcpyDeviceToHost);
+            st_memcpy(values, val, sizeof values, hipMemcpyDeviceToHost);
+            bool match = true;
+            for (int i = 0; i < R; ++i)
+                match &= got[i] == ids[i] && values[i] == scores[ids[i]];
+            ok("rowtopk_f32 sharded proposals", match, "world=" + std::to_string(world) +
+                                                      " chain=" + std::to_string(chain));
+        }
+    }
+}
+
 /* ------------------------------------------- the full-vocabulary DSpark walk, sharded
  *
  * dspark_walk_step (r4d_ds41_walk.hip) on the card against a host walk, token for token: W ranks'
@@ -11786,6 +11836,8 @@ void ds41_packed_kv_cases(const Plugin& pl, bool attn, bool score) {
         if (attn) {
             kvf8::attn_case(pl, 1, 16, ratio, 512, false, true, true);
             kvf8::attn_case(pl, 5, 16, ratio, 512, false, true, true);
+            for (int heads : {16, 24, 48})
+                kvf8::attn_case(pl, 6, heads, ratio, 512, heads == 24, true, true);
             kvf8::attn_case(pl, 64, 16, ratio, 512, false, true, true);
             kvf8::attn_case(pl, 49, 16, ratio, 512, true, true, false);
             kvf8::attn_case(pl, 5, 16, ratio, 512, false, false, true);
@@ -39661,6 +39713,7 @@ static void device_phase(const Plugin& pl) {
             }
         }
         rowtopk_shard_case(pl);
+        proposal_top8_case(pl);
     }
 
     /* dequant_w4_bf16's case is the w4 round trip, named for the row so the coverage check sees
