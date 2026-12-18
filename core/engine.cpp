@@ -1723,7 +1723,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     const bool early = cfg_.expert_early_promote && !embedding_ &&
         EarlyTiering::eligible(*nb, cfg_.tp) &&
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
-            return EarlyTiering::ready(rank->plan.adapt_trunk_layers, rank->ctx.n_route_layers(),
+            return EarlyTiering::ready((int)rank->program.meta.n_layers, rank->ctx.n_route_layers(),
                                        rank->heat.enabled(), rank->mover.dma_active());
         });
     if (early) RAD_TRY(rad_event_sync(step_end_));
@@ -1737,7 +1737,7 @@ int Engine::issue_ahead(const RadBatch** out) {
         const Rank& r = *ranks_.front();
         RAD_INFO("early-promote: first eligible batch step=%d rows=%d out=%d draft=%d; "
                  "ready trunk=%d routes=%d heat=%d dma=%d", nb->step, nb->n_tok, nb->n_out,
-                 nb->draft_pass, r.plan.adapt_trunk_layers, r.ctx.n_route_layers(),
+                 nb->draft_pass, (int)r.program.meta.n_layers, r.ctx.n_route_layers(),
                  (int)r.heat.enabled(), (int)r.mover.dma_active());
     }
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);

@@ -1062,11 +1062,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
         opt_flag("--expert-fast-adapt",
-                 "use short routing history for TP6 DeepSeek V4.1 expert placement\n"
-                 "                                    with --copyless-residents and no disk tier. Use a decode\n"
-                 "                                    profile to seed the history. Off by default", &Config::expert_fast_adapt),
+                 "use short routing history and scaled shadow caps for DeepSeek V4.1\n"
+                 "                                    expert placement (no disk tier). Use a decode profile\n"
+                 "                                    to seed the history. Off by default", &Config::expert_fast_adapt),
         opt_flag("--expert-early-promote",
-                 "run --expert-fast-adapt before the next pipelined decode\n"
+                 "run the placement tick before the next pipelined decode\n"
                  "                                    on one sequence. Adds a host wait. Off by default",
                  &Config::expert_early_promote),
         opt_flag("--prefill-map-cold",

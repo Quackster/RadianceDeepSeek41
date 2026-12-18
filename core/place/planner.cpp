@@ -735,7 +735,7 @@ int Planner::assign_layer_offload(Plan* p) {
 static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
     const Config& cfg = *in.config;
     const auto& m = in.program->meta;
-    if (!cfg.expert_fast_adapt || !cfg.copyless_residents || !p->dynamic ||
+    if (!cfg.expert_fast_adapt || !p->dynamic ||
         m.n_layers != 40 || m.n_expert != 384 || m.n_expert_used != 6)
         return;
 

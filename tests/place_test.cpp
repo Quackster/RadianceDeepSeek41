@@ -889,8 +889,9 @@ TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
     CHECK_OK(h.init(after, HeatParams{}));
     CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
     CHECK_EQ(h.heat(after.unit_of_weight[40*64 + 2]), 4.5f);
-    /* Four ranks over the same window opt in too -- the policy is priced on the window, not on a
-     * rank count -- while static placement and classic two-way demotions opt out. */
+    /* Four ranks over the same window and classic overflow-pool demotions (copyless_residents=false)
+     * opt in too -- the policy is priced on the window, not on a rank count or copyless copies --
+     * while static placement (--deterministic) still opts out. */
     Plan fallback;
     CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 4));
     CHECK_EQ(fallback.adapt_trunk_layers, 40);
@@ -900,7 +901,7 @@ TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
     cfg.deterministic = false;
     cfg.copyless_residents = false;
     CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
-    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+    CHECK_EQ(fallback.adapt_trunk_layers, 40);
 }
 
 /* The same policy at two, four and six ranks, and on a rank whose rates were not dealt evenly.
