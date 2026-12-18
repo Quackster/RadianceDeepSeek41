@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <string>
 
+#include "vision_cache.h"
+
 namespace rad {
 
 int Engine::run_encodes() {
@@ -91,6 +93,17 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
+    const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
+                       prog.encoder.span_rows && prog.encoder.patch_dim == 592;
+    if (reuse && !vision_cache_)
+        vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget());
+    if (reuse) {
+        int64_t hits = 0;
+        for (auto& ip : items)
+            if (vision_cache_->restore(ip, prog.encoder)) ++hits;
+        if (hits) RAD_INFO("DS41 vision cache reused %lld image(s), %zu bytes retained",
+                           (long long)hits, vision_cache_->bytes());
+    }
     mm::Item* first_unencoded = nullptr;
     for (auto& ip : items) {
         if (!ip->encoded) { first_unencoded = ip.get(); break; }
@@ -114,6 +127,10 @@ int Engine::run_encodes() {
 
     std::vector<BatchBuilder::EncoderPart> parts;
     int64_t np = 0;
+    // Typed spans use zero-padded 3x3 grids. Their merged rows can exceed
+    // the encoder output capacity even when all raw patches would fit.
+    int64_t merged_rows = 0;
+    const int64_t row_cap = enc.span_rows && enc.merge > 0 ? max_p / enc.merge : 0;
     int32_t seg_grid = 0;
     int non_sep_segs = 0;
     for (auto& ip : items) {
@@ -156,6 +173,20 @@ int Engine::run_encodes() {
             if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
             if (one_seg && !sep && non_sep_segs > 0) break;
             if (np + seg_p > max_p) break;
+            if (row_cap > 0) {
+                const int64_t rows = it.row_at(seg + 1) - it.row_at(seg);
+                if (rows < 1 || rows > row_cap) {
+                    RAD_ERR("encoder: one grid of %lld merged rows exceeds the pass capacity of %lld",
+                            (long long)rows, (long long)row_cap);
+                    return RAD_E_STATE;
+                }
+                if (rows > row_cap - merged_rows) {
+                    RAD_DEBUG("encoder: split typed image batch at %lld rows before %lld more",
+                              (long long)merged_rows, (long long)rows);
+                    break;
+                }
+                merged_rows += rows;
+            }
             np += seg_p;
             if (!sep) { seg_grid = g; ++non_sep_segs; }
         }
@@ -339,6 +370,14 @@ int Engine::run_encodes() {
         n_patches = np;
         for (const BatchBuilder::EncoderPart& p : parts) {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
+            if (reuse && !audio && p.seg0 == 0 && p.n_seg == 1) {
+                for (const auto& ip : items) {
+                    if (ip.get() == &it) {
+                        vision_cache_->remember(ip, enc);
+                        break;
+                    }
+                }
+            }
             it.seg_done = p.seg0 + p.n_seg;
             if (it.seg_done >= it.n_seg && !it.encoded) {
                 it.encoded = true;
