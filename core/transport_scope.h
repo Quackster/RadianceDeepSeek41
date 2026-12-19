@@ -11,7 +11,7 @@ inline size_t budget() noexcept {
 #else
     static const size_t bytes = []() -> size_t {
         const char* s = std::getenv("RADIANCE_DS41_VISION_MIB");
-        if (!s || !*s) return 0;
+        if (!s || !*s) return 256u * 1024 * 1024;
         char* end = nullptr;
         const long n = std::strtol(s, &end, 10);
         return *end || n < 1 || n > 1024 ? 0 : (size_t)n * 1024 * 1024;

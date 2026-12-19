@@ -93,6 +93,7 @@ public:
         if (it.embd.size() != it.types.size() * (size_t)enc.n_embd) return;
         auto p = find(tag->scope, it, enc, now);
         if (p != entries_.end()) {
+            p->expires = now + std::chrono::minutes(30);
             entries_.splice(entries_.begin(), entries_, p);
             return;
         }

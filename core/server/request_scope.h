@@ -1,6 +1,7 @@
 #pragma once
 #include "vision_tag.h"
 #include "server/http.h"
+#include "server/oai.h"
 #include "util/json.h"
 #include <optional>
 #ifdef RAD_HAVE_VISION_DIGEST
@@ -54,8 +55,9 @@ inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
     if (req.raw_peer.empty() || req.peer.empty() || req.body.empty()) return {};
     try {
         // Use original, untruncated identity fields. Log labels are sanitized and can collide.
-        const Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) return {};
+        bool over = false, deep = false;
+        const Json body = server::parse_json_bounded(req.body, 0, &over, &deep);
+        if (over || deep || !body.is_object()) return {};
         std::string input;
         auto put = [&](const std::string& value) {
             const uint64_t n = value.size();
@@ -118,6 +120,15 @@ inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
 // authorization field travels to the engine.
 inline void mark(mm::PromptMedia& media, const server::HttpRequest& req) noexcept {
     if (!budget() || media.items.empty()) return;
+    bool typed = false;
+    for (const auto& p : media.items) {
+        if (p.item && p.item->kind == mm::Kind::Image && !p.item->types.empty() &&
+            p.item->patch_dim == 592) {
+            typed = true;
+            break;
+        }
+    }
+    if (!typed) return;
     if (auto s = identity(req)) {
         try {
             for (auto& p : media.items) attach(p.item, *s);

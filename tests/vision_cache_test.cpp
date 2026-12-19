@@ -1,4 +1,5 @@
 #include "rad_test.h"
+#include "mm/media.h"
 #include "server/request_scope.h"
 #include "vision_cache.h"
 
@@ -113,6 +114,45 @@ TEST(vision_cache_verifies_image_layout_bounds_and_expiry) {
     invalid->embd.resize(invalid->n_rows()*e.n_embd); invalid->cancelled.store(true);
     c.remember(invalid,e,now); REQUIRE(!c.restore(image(1,b),e,now));
 }
+TEST(vision_cache_round_trips_real_deepseek_processor_output) {
+    mm::VisionConfig config;
+    config.family = mm::Family::DeepSeek41;
+    config.patch = 14;
+    config.temporal = 1;
+    config.merge = 3;
+    config.max_image_tokens = 1024;
+    config.image_token = "<image>";
+    config.tok_image = 100;
+    config.image_min_pixels = config.video_min_pixels = 295936;
+    config.max_patches = config.max_image_tokens * 9;
+    config.image_max_pixels = config.video_max_pixels = config.max_patches * 14 * 14;
+    config.min_frames = config.max_frames = 1;
+    config.fps = 1.0;
+    mm::Processor processor;
+    REQUIRE_EQ(processor.init(config, [](const std::string&) { return std::vector<int32_t>{1}; }), RAD_OK);
+    mm::Frame frame;
+    frame.w = 200;
+    frame.h = 120;
+    frame.rgb.assign(frame.w * frame.h * 3, 41);
+    std::string error;
+    std::shared_ptr<mm::Item> original, repeated, changed;
+    REQUIRE_EQ(processor.image_from(frame, &original, &error), RAD_OK);
+    REQUIRE_EQ(processor.image_from(frame, &repeated, &error), RAD_OK);
+    frame.rgb.assign(frame.rgb.size(), 0);
+    REQUIRE_EQ(processor.image_from(frame, &changed, &error), RAD_OK);
+    for (auto* item : {&original, &repeated, &changed}) attach(*item, a);
+    auto enc = encoder();
+    enc.max_patches = config.max_patches;
+    Cache cache(32u << 20);
+    original->embd.resize(original->n_rows() * enc.n_embd);
+    for (size_t i = 0; i < original->embd.size(); ++i) original->embd[i] = uint16_t(i);
+    cache.remember(original, enc);
+    REQUIRE(cache.restore(repeated, enc));
+    CHECK(original->embd == repeated->embd);
+    CHECK(repeated->pixels.empty());
+    CHECK(!cache.restore(changed, enc));
+}
+
 #ifdef RAD_HAVE_VISION_DIGEST
 TEST(vision_cache_isolates_connections_and_sessions){
     server::HttpRequest req;

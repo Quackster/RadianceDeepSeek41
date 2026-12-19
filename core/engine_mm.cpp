@@ -95,9 +95,11 @@ int Engine::run_encodes() {
      * sequences are not stalled across a multi-item or multi-segment backlog. */
     const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
                        prog.encoder.span_rows && prog.encoder.patch_dim == 592;
-    if (reuse && !vision_cache_)
-        vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget());
-    if (reuse) {
+    if (reuse && !vision_cache_) {
+        try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
+        catch (const std::bad_alloc&) { /* Continue with the normal encoder. */ }
+    }
+    if (reuse && vision_cache_) {
         int64_t hits = 0;
         for (auto& ip : items)
             if (vision_cache_->restore(ip, prog.encoder)) ++hits;
@@ -368,7 +370,7 @@ int Engine::run_encodes() {
         n_patches = np;
         for (const BatchBuilder::EncoderPart& p : parts) {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
-            if (reuse && !audio && p.seg0 == 0 && p.n_seg == 1) {
+            if (reuse && vision_cache_ && !audio && p.seg0 == 0 && p.n_seg == 1) {
                 for (const auto& ip : items) {
                     if (ip.get() == &it) {
                         vision_cache_->remember(ip, enc);
