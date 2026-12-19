@@ -32,7 +32,7 @@ struct Ds41Meta {
      * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
      * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
     explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
-                      bool engram = false) {
+                      bool engram = false, int dspark_stages = 1, int dspark_block = 3) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -63,9 +63,11 @@ struct Ds41Meta {
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
         if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
         if (dspark) {
+            const std::string stages = std::to_string(dspark_stages);
+            const std::string blk = std::to_string(dspark_block);
             const std::pair<const char*, const char*> dk[] = {
-                { "deepseek41.nextn_predict_layers", "1" },
-                { "deepseek41.dspark.block_size", "3" },
+                { "deepseek41.nextn_predict_layers", stages.c_str() },
+                { "deepseek41.dspark.block_size", blk.c_str() },
                 { "deepseek41.dspark.noise_token_id", "5" },
                 { "deepseek41.dspark.target_layers", "1,2" },
                 { "deepseek41.dspark.markov_rank", "32" },
@@ -366,6 +368,48 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
         auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
         CHECK(steps_ok(passes));
     }
+}
+
+TEST(ds41_packed_cache_rows_are_rank_independent) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_PACK_KV";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    unsetenv(env.key);
+    std::map<int, int> full;
+    for (const int world : { 1, 2, 4, 6 })
+        for (int rank = 0; rank < world; ++rank) {
+            Ds41Meta dm(2, false, true, 40, false, 3, 5);
+            dm.meta.n_expert = 72;
+            for (size_t i = 0; i < dm.k.size(); ++i)
+                if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            auto c = ds41_ctx(RAD_F8E4M3, rank, world);
+            c.max_spec = 5;
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+            std::map<std::string, const RecKV*> groups;
+            for (const auto& g : b.kv_groups) groups[g.name] = &g;
+            for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
+                REQUIRE(groups.count(key));
+                CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+            }
+            CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
+            CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
+            CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
+            CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
+            int packed = 0;
+            for (const auto& o : b.ops) {
+                if (o.op == "attn_sparse_sink_packed") ++packed;
+                CHECK(o.op != "attn_sparse_sink");
+            }
+            if (rank == 0) full[world] = packed;
+            CHECK(packed == 0 || packed == full[world]);
+            if (rank == 0) CHECK(packed >= 43);
+        }
 }
 
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
