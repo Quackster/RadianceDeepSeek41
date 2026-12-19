@@ -912,7 +912,6 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
 TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
     Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
     Ds41Option temp("RADIANCE_DS41_COUPLE_QTEMP", "0.7");
-    Ds41Option fuse("RADIANCE_DS41_DSP_FUSE", "1");
     for (int world : { 1, 6 }) for (int rank = 0; rank < world; ++rank) {
         Ds41Meta dm(2, false, true, 3, false, 3, 5);
         auto c = ds41_ctx(RAD_F8E4M3, rank, world);
@@ -1010,7 +1009,6 @@ TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
 }
 
 TEST(ds41_dspark_coupling_fails_closed_but_missing_post_fusion_is_optional) {
-    Ds41Option fuse("RADIANCE_DS41_DSP_FUSE", "1");
     Ds41Meta dm(2, false, true);
     auto c = ds41_ctx(RAD_BF16, 0, 3);
     c.max_spec = 3;

@@ -430,7 +430,6 @@ struct Dsp {
     rad_buf draws = 0, state = 0;
     rad_op propose = 0;
     double q_temp = 0.6;
-    bool fuse_post = false;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
      * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
      * keys a step [block * wseqs, 4] f32 (a u64 in a 16-byte slot, ds41_walk_geom.h) zeroed by wfill and
@@ -2695,8 +2694,6 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
             m.couple_qtemp = temp;
         }
     }
-    if (const char* value = std::getenv("RADIANCE_DS41_DSP_FUSE"))
-        d.fuse_post = !std::strcmp(value, "1");
     d.taps = gl(meta, "dspark.target_layers");
     std::sort(d.taps.begin(), d.taps.end());
     bool ok = !d.taps.empty() && d.noise >= 0 && d.noise < c.n_vocab && d.rank > 0 && d.rank % 32 == 0 &&
@@ -2895,22 +2892,9 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                        {}, { d.attn_out }, { d.attn_out });
     /* DSpark has its own streams and gates, including on attention-zero ranks. The post
      * consumes the attention gates before mix_f can overwrite them. */
-    if (d.fuse_post)
-        L.pcn_f = fused(b, "mhc_post_collapse_rmsnorm",
-                        { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
-                          RAD_F64("eps", c.eps), RAD_STR("dtype", "bf16") },
-                        { L.ffn_norm }, { d.attn_out, d.h0, d.post, d.comb, d.pre_a }, { d.h1, d.x, d.act.x });
-    if (!L.pcn_f) L.pcn_f = post_collapse_norm(b, m, Q, L.ffn_norm, d.attn_out, d.h0, d.h1, d.pre_a,
-                                               d.x, d.act.x, d.post, d.comb);
-    if (!L.pcn_f) L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
-    L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
-    if (L.pcn_f && L.ar_attn && g.world == 4 && m.ar_pcn4) {
-        const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
-        L.ar_pcn_f = ar_post_collapse_norm(b, m, Q, wmode, L.ffn_norm, d.attn_out, d.h0, d.post,
-                                           d.comb, d.h1, d.pre_a, d.x, d.act.x);
+            m.couple_qtemp = temp;
+        }
     }
-    if (!L.pcn_f) L.cn_f = collapse_norm(b, m, Q, L.ffn_norm, d.h1, d.pre_a, d.x, d.act.x);
-    if (!L.pcn_f && !L.cn_f) {
         L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
         L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
     }
@@ -3977,7 +3961,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: a DSpark query pass staged at a block this drafter has no ops for");
         return;
     }
-    if (d.propose && batch->n_out != T) {
+    if (d.propose && (batch->n_out != T || !batch->seq_ids)) {
         rad_step_fail(x, "deepseek41: coupled DSpark needs a whole block and a sequence ID per drafting row");
         return;
     }
