@@ -229,6 +229,11 @@ int Engine::step_state_init() {
             RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
         depth_of_.assign((size_t)n_slot, 0);
+        dspark_history_.clear();
+        if (drafter_.kind == RAD_DRAFT_BLOCK && drafter_.name &&
+            !std::strcmp(drafter_.name, "dspark") && drafter_.depth == 5 &&
+            !tree_ && !df2_lawless_ && !depth_cfg_.load && depth_cfg_.min == 1)
+            dspark_history_.resize((size_t)n_slot);
         RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
                  "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
                  "always run); a row with no law drafts %d",
@@ -1229,7 +1234,29 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * count from the running draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
-        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        // Select a common ceiling independently of the proposals being drawn.
+        // Only truncate verification. DSpark still constructs its trained block
+        // and records every committed context row, including during prefill.
+        if (!dspark_history_.empty() && n >= 2 && n <= 8 && mx >= 2) {
+            DSparkBatch batch;
+            for (int i = 0; i < n; ++i) {
+                const auto& row = block_row_[(size_t)i];
+                if ((size_t)row.card >= dspark_history_.size()) break;
+                int previous = 0;
+                for (const auto& e : sched_.plan().e)
+                    if (e.seq == row.seq && !e.is_prefill) { previous = e.n_spec; break; }
+                const bool greedy = (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u;
+                batch.add(dspark_history_[(size_t)row.card], row.seq, greedy, previous);
+            }
+            if (batch.count == n) mx = batch.depth(mx);
+        }
+        // A zero confidence threshold cannot cut another position. Use
+        // the same asynchronous path as greedy, including for a lone row.
+        if (!dspark_history_.empty() && depth_cfg_.stop == 0) {
+            std::fill_n(depth_of_.begin(), n, mx);
+            return RAD_OK;
+        }
         bool any_coupled = false;
         for (int i = 0; i < n; ++i) {
             if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
@@ -1321,6 +1348,8 @@ int Engine::finish_block_drafter(const StepOut& so) {
                 sched_.block_end();
                 return RAD_E_STATE;
             }
+            if (!e.is_prefill && !e.ngram && (size_t)e.card < dspark_history_.size())
+                dspark_history_[(size_t)e.card].observe(e.seq, e.n_spec, S.acc);
         }
     }
     sched_.block_end();
