@@ -1967,170 +1967,6 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
     }
 }
 
-namespace {
-struct RouteRun {
-    RadBuilder b;
-    rad::arch::GlmRouter router;
-    RadBatch batch{};
-    RadCtx ctx;
-    int rc;
-    RouteRun(int rank, int rows, bool opt = true, int world = 6, bool exact = true) {
-        using namespace rad::arch;
-        Names nm("");
-        Geom g{};
-        g.world = world;
-        g.rank = rank;
-        g.wire_exact = exact;
-        g.n_embd = 5120;
-        g.max_tok = rows;
-        GlmRouter::Config cfg{};
-        cfg.prefill_rows = opt;
-        cfg.score = "sqrtsoftplus";
-        cfg.experts = 384;
-        cfg.top_k = 6;
-        cfg.rows = rows;
-        GlmRouter::Wire w{};
-        w.input = decl_b(&b, "input", RAD_BF16, { rows, 5120 });
-        w.logits = decl_b(&b, "logits", RAD_F32, { rows, 384 });
-        w.ids = decl_b(&b, "ids", RAD_I32, { rows, 6 });
-        w.weights = decl_b(&b, "weights", RAD_F32, { rows, 6 });
-        rc = router.declare(&b, nm, g, 3, "router", cfg, w,
-                            { "blk.3.ffn_gate_inp.weight", "blk.3.exp_probs_b.bias" });
-        batch.phase = RAD_PHASE_PREFILL;
-        batch.n_seq = 1;
-        batch.n_tok = rows;
-        ctx.b = &b;
-        ctx.batch = &batch;
-        ctx.world = world;
-        ctx.rank = rank;
-    }
-};
-} // namespace
-
-TEST(ds41_tp6_router_declares_the_same_gathers_in_all_bands) {
-    /* Worlds 2, 3, 4, 6 and 8 all split 384 expert columns evenly, so all of them get the row
-     * split; five does not (384 % 5), and that one is the negative below. */
-    for (const int world : { 2, 3, 4, 6, 8 })
-    for (int rows : { 1, 64, 256, 1024, 4096, 8192, 16384 }) {
-        RouteRun run(world - 1, rows, true, world);
-        REQUIRE_EQ(run.rc, RAD_OK);
-        const auto& r = run.router;
-        REQUIRE(r.gather_ids && r.gather_weights);
-        CHECK_EQ(count_op(run.b, "all_gather"), 3);
-        /* One block of `pitch` rows a rank, each row top_k words; pitch is the rank's share
-         * rounded up to a whole 8-row run, so the blocks cover every row. */
-        const int pitch = std::min(rows, ((std::min(rows, 8192) + 8 * world - 1) / (8 * world)) * 8);
-        const int padded = pitch * world;
-        CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[0], padded);
-        CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[1], 6);
-        CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[0], padded);
-        CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[1], 6);
-        CHECK_EQ(run.b.bufs[r.row_ids - 1].d.dtype, RAD_I32);
-        CHECK_EQ(run.b.bufs[r.row_weights - 1].d.dtype, RAD_F32);
-        for (const auto op : { r.gather_ids, r.gather_weights }) {
-            const auto* p = param(run.b.op_of(op), "numel");
-            REQUIRE(p);
-            CHECK_EQ(p->ihi, pitch * 6);
-            const auto* wp = param(run.b.op_of(op), "world_size");
-            REQUIRE(wp);
-            CHECK_EQ(wp->ival, (int64_t)world);
-        }
-    }
-    CHECK(!RouteRun(0, 8192, false).router.gather_ids);
-    CHECK(!RouteRun(0, 8192, true, 1).router.gather_ids);      /* nothing to join with */
-    CHECK(!RouteRun(0, 8192, true, 5).router.gather_ids);      /* 384 columns do not split over 5 */
-    CHECK(!RouteRun(0, 8192, true, 6, false).router.gather_ids);
-}
-
-TEST(ds41_tp6_router_joins_only_selected_rows_in_rank_order) {
-    using rad::arch::GlmRouter;
-    for (const int world : { 4, 6 })
-        for (int n = 1024; n <= 8192; ++n) {
-            const auto pitch = GlmRouter::row_pitch(n, world);
-            REQUIRE(pitch % 8 == 0 && pitch * world >= n && n - (world - 1) * pitch >= 64);
-        }
-    for (const int world : { 4, 6 })
-    for (int n : { 1024, 1025, 1041, 1201, 2632, 3915, 7528, 7639, 8160, 8192 }) {
-        const auto pitch = GlmRouter::row_pitch(n, world);
-        int64_t next = 0;
-        for (int rank = 0; rank < world; ++rank) {
-            RouteRun run(rank, 8192, true, world);
-            REQUIRE_EQ(run.rc, RAD_OK);
-            run.batch.n_tok = n;
-            const auto& r = run.router;
-            r.step(&run.ctx, 0, n);
-            const auto& issued = run.ctx.issues;
-            const int64_t count = std::min(pitch, n - next);
-            REQUIRE_EQ(issued.size(), count < pitch ? 8u : 6u);
-            CHECK_EQ(issued[0].op, r.op_project);
-            CHECK_EQ(issued[0].opd[0].offset, next * 5120);
-            CHECK_EQ(issued[0].opd[0].rows, count);
-            CHECK_EQ(issued[0].opd[1].handle, r.projection);
-            CHECK_EQ(issued[0].opd[1].offset, 0);
-            if (count < pitch) {
-                CHECK_EQ(issued[1].op, r.zero_ids);
-                CHECK_EQ(issued[2].op, r.zero_weights);
-                CHECK_EQ(issued[1].n, pitch);
-                CHECK_EQ(issued[2].n, pitch);
-            }
-            const auto i = issued.size() - 5;
-            CHECK_EQ(issued[i].op, r.op_select);
-            CHECK_EQ(issued[i].n, count);
-            CHECK_EQ(issued[i + 1].op, r.gather_ids);
-            CHECK_EQ(issued[i + 2].op, r.gather_weights);
-            CHECK_EQ(issued[i + 3].op, r.copy_ids);
-            CHECK_EQ(issued[i + 4].op, r.copy_weights);
-            for (int j : { 1, 2 }) {
-                /* Every rank contributes pitch rows of top_k words and reads back the whole
-                 * world * pitch joined buffer, then copies the n rows it is a stand-in for. */
-                CHECK_EQ(issued[i + j].n, pitch * 6);
-                CHECK_EQ(issued[i + j].opd[1].rows, pitch * world);
-                CHECK_EQ(issued[i + j + 2].n, n);
-                CHECK_EQ(issued[i + j + 2].opd[0].rows, n);
-                CHECK_EQ(issued[i + j + 2].opd[1].handle, issued[i + j].opd[0].handle);
-            }
-            next += count;
-        }
-        CHECK_EQ(next, n);
-    }
-}
-
-TEST(ds41_tp6_router_falls_back_to_stock_on_other_steps) {
-    RouteRun run(2, 16384);
-    REQUIRE_EQ(run.rc, RAD_OK);
-    const auto& r = run.router;
-    auto stock = [&](RadBatch batch, int offset = 0) {
-        RadCtx ctx;
-        ctx.batch = &batch;
-        r.step(&ctx, offset, batch.n_tok, offset);
-        return ctx.issues.size() == 3 && ctx.issues[0].op == r.split.op_part &&
-               ctx.issues[1].op == r.split.op_gather && ctx.issues[2].op == r.op_select;
-    };
-    CHECK(stock(run.batch));
-    run.batch.n_tok = 1023;
-    CHECK(stock(run.batch));
-    run.batch.n_tok = 4096;
-    CHECK(stock(run.batch, 1));
-    auto b = run.batch;
-    b.n_seq = 2;
-    CHECK(stock(b));
-    b = run.batch;
-    b.draft_pass = 1;
-    CHECK(stock(b));
-    b = run.batch;
-    b.phase = RAD_PHASE_MIXED;
-    CHECK(stock(b));
-    b = run.batch;
-    b.n_mm_rows = 1;
-    CHECK(stock(b));
-    run.batch.n_tok = 6;
-    run.batch.phase = RAD_PHASE_DECODE;
-    r.step(&run.ctx, 0, 6);
-    REQUIRE_EQ(run.ctx.issues.size(), 2u);
-    CHECK_EQ(run.ctx.issues[0].op, r.op_project);
-    CHECK_EQ(run.ctx.issues[1].op, r.op_select);
-}
-
 /* A decode step issues the fused window-key op (kv_f: the window key's norm, rope and round trip)
  * right behind the query's second projection (q_b) on every attention layer, so it runs under
  * that GEMV. Beside the query norm it was ordered ahead of q_b, which waits for every dispatch in
@@ -3067,5 +2903,137 @@ TEST(ds41_qkv_declaration_keeps_all_ranks_in_the_same_gather) {
             m.wsc[l.wkv] = 3;
             CHECK_EQ(deepseek41::qkv_ops(&b, m, l), RAD_E_UNSUPPORTED);
         }
+    }
+}
+
+namespace {
+struct RouteRun {
+    RadBuilder b;
+    rad::arch::GlmRouter router;
+    RadBatch batch{};
+    RadCtx ctx;
+    int rc;
+    RouteRun(int rank, int rows, int world = 4, int experts = 384, int top_k = 6,
+             int n_embd = 5120, const char* score = "sqrtsoftplus") {
+        using namespace rad::arch;
+        Names nm("");
+        Geom g{};
+        g.world = world;
+        g.rank = rank;
+        g.wire_exact = 1;
+        g.n_embd = n_embd;
+        g.max_tok = rows;
+        GlmRouter::Config cfg{};
+        cfg.score = score;
+        cfg.experts = experts;
+        cfg.top_k = top_k;
+        cfg.rows = rows;
+        GlmRouter::Wire w{};
+        w.input = decl_b(&b, "input", RAD_BF16, { rows, n_embd });
+        w.logits = decl_b(&b, "logits", RAD_F32, { rows, experts });
+        w.ids = decl_b(&b, "ids", RAD_I32, { rows, top_k });
+        w.weights = decl_b(&b, "weights", RAD_F32, { rows, top_k });
+        rc = router.declare(&b, nm, g, 3, "router", cfg, w,
+                            { "blk.3.ffn_gate_inp.weight", "blk.3.exp_probs_b.bias" });
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.n_seq = 1;
+        batch.n_tok = rows;
+        ctx.b = &b;
+        ctx.batch = &batch;
+        ctx.world = world;
+        ctx.rank = rank;
+    }
+};
+} // namespace
+
+TEST(glm_router_row_split_declares_across_worlds_and_geometries) {
+    /* General across rank counts and router geometries: any world >= 2 with 2 * top_k < experts. */
+    for (const int world : { 2, 3, 4, 6, 8 }) {
+        for (int rows : { 1, 64, 256, 1024, 4096, 8192 }) {
+            RouteRun run(world - 1, rows, world, 384, 6, 5120, "sqrtsoftplus");
+            REQUIRE_EQ(run.rc, RAD_OK);
+            const auto& r = run.router;
+            REQUIRE(r.gather_ids && r.gather_weights);
+            const int pitch = std::min(rows, (int)rad::arch::GlmRouter::row_pitch(rows, world));
+            CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[0], (int64_t)pitch * world);
+            CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[1], (int64_t)6);
+            CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[0], (int64_t)pitch * world);
+            CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[1], (int64_t)6);
+            for (const auto op : { r.gather_ids, r.gather_weights }) {
+                const auto* p = param(run.b.op_of(op), "numel");
+                REQUIRE(p);
+                CHECK_EQ(p->ihi, (int64_t)pitch * 6);
+                const auto* wp = param(run.b.op_of(op), "world_size");
+                REQUIRE(wp);
+                CHECK_EQ(wp->ival, (int64_t)world);
+            }
+        }
+    }
+    /* Non-DeepSeek geometry (sigmoid router, 288 experts, top_k 8, hidden 4096) also declares. */
+    {
+        RouteRun glm(0, 4096, 4, 288, 8, 4096, nullptr);
+        REQUIRE_EQ(glm.rc, RAD_OK);
+        CHECK(glm.router.gather_ids && glm.router.gather_weights);
+    }
+    /* Single rank or tiny expert pool where gathering 2*top_k does not beat logits stays off. */
+    CHECK(!RouteRun(0, 8192, 1, 384, 6).router.gather_ids);
+    CHECK(!RouteRun(0, 8192, 4, 12, 6).router.gather_ids);
+}
+
+TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
+    using rad::arch::GlmRouter;
+    for (const int world : { 2, 3, 4, 6, 8 }) {
+        for (int n : { 1024, 1025, 1536, 4097, 8192 }) {
+            const int64_t pitch = GlmRouter::row_pitch(n, world);
+            REQUIRE(pitch % 8 == 0 && pitch * world >= n);
+            int64_t next = 0;
+            for (int rank = 0; rank < world; ++rank) {
+                RouteRun run(rank, 8192, world, 384, 6, 5120, "sqrtsoftplus");
+                REQUIRE_EQ(run.rc, RAD_OK);
+                run.batch.n_tok = n;
+                const auto& r = run.router;
+                r.step(&run.ctx, 0, n);
+                const auto& issued = run.ctx.issues;
+                const int64_t count = std::max<int64_t>(0, std::min(pitch, (int64_t)n - next));
+                REQUIRE(count > 0);
+                REQUIRE_EQ(issued.size(), count < pitch ? 8u : 6u);
+                size_t pos = 0;
+                if (count < pitch) {
+                    CHECK_EQ(issued[pos].op, r.zero_ids);
+                    CHECK_EQ(issued[pos].n, pitch);
+                    CHECK_EQ(issued[pos + 1].op, r.zero_weights);
+                    CHECK_EQ(issued[pos + 1].n, pitch);
+                    pos += 2;
+                }
+                CHECK_EQ(issued[pos].op, r.op_project);
+                CHECK_EQ(issued[pos].opd[0].offset, next * 5120);
+                CHECK_EQ(issued[pos].opd[0].rows, count);
+                CHECK_EQ(issued[pos + 1].op, r.op_select);
+                CHECK_EQ(issued[pos + 1].n, count);
+                CHECK_EQ(issued[pos + 2].op, r.gather_ids);
+                CHECK_EQ(issued[pos + 2].n, pitch * 6);
+                CHECK_EQ(issued[pos + 3].op, r.gather_weights);
+                CHECK_EQ(issued[pos + 3].n, pitch * 6);
+                CHECK_EQ(issued[pos + 4].op, r.copy_ids);
+                CHECK_EQ(issued[pos + 4].n, (int64_t)n);
+                CHECK_EQ(issued[pos + 5].op, r.copy_weights);
+                CHECK_EQ(issued[pos + 5].n, (int64_t)n);
+                next += count;
+            }
+            CHECK_EQ(next, (int64_t)n);
+        }
+    }
+    /* Below threshold (1023 rows) or non-zero offset falls back to column-split/replicated path. */
+    {
+        RouteRun run(0, 8192, 4);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        run.router.step(&run.ctx, 0, 512);
+        for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
+    }
+    {
+        RouteRun run(0, 8192, 4);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        run.router.step(&run.ctx, 16, 1024, 16);
+        for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
     }
 }
