@@ -1,6 +1,8 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "ds41_pacing.h"
+#include <cstring>
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -2082,6 +2084,16 @@ void Scheduler::set_stage_rows(int64_t rows) {
  * Chunks end on the checkpoint interval (plan_chunk), so a chunk held short leaves a remainder,
  * about the size of the reserve, as the next step's whole chunk. When that would be under the
  * floor, the interval is split into two chunks at or above the floor instead. */
+static bool ds41_text(const Request& r) {
+    return !r.media && !r.embed && !r.score && !r.token_scores && !r.parcel_out && r.output.empty();
+}
+
+bool Scheduler::pace_prefill() const {
+    return prog_->meta.arch_id && !std::strcmp(prog_->meta.arch_id, "deepseek41") &&
+           cfg_.prefill_interleave < 0 && cfg_.mixed_step_target_ms > 0 &&
+           cfg_.prefill_span == 1 && !geo_.exact && !tree_ && !prog_->encoder.bidirectional;
+}
+
 int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget,
                             int64_t reserve, bool shared, bool rows_only,
                             int64_t mixed_target_shares, int64_t mixed_target_decode_reserve) const {
@@ -2094,6 +2106,8 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
      * gets the whole budget, so TTFT does not suffer when there is nobody to starve. Off (0), this
      * is the plain clamp. */
     const auto finish = [&](int64_t cap) -> int64_t {
+        if (mixed_target_active_ && pace_prefill())
+            cap = ds41_pacing::initial(n_computed, cfg_.mixed_step_target_ms, cap, Q);
         const int64_t long_thr = cfg_.long_prefill_token_threshold;
         const int64_t eligible = (int64_t)running_.size() + (int64_t)waiting_.size();
         if (long_thr > 0 && eligible > 1 && n_target - n_computed > long_thr)
@@ -2142,7 +2156,7 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
          * one quantum apiece, the effective allowance grows just enough to make progress; this
          * may miss an impossible target, but it cannot silently starve a queued prompt. */
         const int64_t floor = mixed_target_prefill_planned_ + (mixed_target_shares + 1) * Q;
-        const int64_t allowance = std::max(mixed_target_.cap(), floor);
+        const int64_t allowance = std::max(mixed_allowance_, floor);
         const int64_t left = std::max<int64_t>(0, allowance - mixed_target_prefill_planned_);
         const int64_t participants = mixed_target_shares + 1;
         const int64_t fair = left / participants / Q * Q;
@@ -2537,15 +2551,20 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         /* An admission shares the step the same way: otherwise a cold prompt with requests
          * queued behind it takes every token left. The hit is known by now, so the cap applies
          * to what really has to run. */
-        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
-                                     false, mixed_target_shares, 0);
+        int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
+                               false, mixed_target_shares, 0);
+        const bool restoring = mixed_target_active_ && pace_prefill() &&
+                               r.n_computed >= 131072 && ds41_text(r);
+        if (restoring)
+            cap = std::min(cap, ds41_pacing::restore_rows(r.n_computed, cfg_.mixed_step_target_ms,
+                                                         mixed_target_prefill_planned_, geo_.quantum));
         const int64_t end = chunk_end(r, target);
         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
             (!mixed_target_active_ || r.media))
             want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
-        else if (cap < budget && want > 0)
+        else if (cap < budget && want > 0 && !restoring)
             admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r);
     }
     int rc = RAD_OK;
@@ -2904,6 +2923,8 @@ const RadBatch* Scheduler::step(int* status) {
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing
      * decoding there is nothing to give steps to, and the hold is dropped. */
     bool any_decoding = false;
+    int writers = 0;
+    const bool pace = pace_prefill();
     bool hold_prefill = false;
     held_prefill_ = 0;
     if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
@@ -2913,12 +2934,17 @@ const RadBatch* Scheduler::step(int* status) {
             const Request& r = *s.req;
             if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
             any_decoding = true;
-            break;
+            if (!pace) break;
+            if (!s.exporting && !s.export_busy()) ++writers;
         }
         if (!any_decoding) interleave_left_ = 0;
         hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
     }
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
+    // Use one allowance for admission, continuing chunks and the pass
+    // that returns unused budget. Keep the learned value for a solo writer.
+    mixed_allowance_ = mixed_target_.cap();
+    if (writers >= 2) mixed_allowance_ = std::min<int64_t>(mixed_allowance_, 1536);
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
      * long as the intervals it carries, so a decode row riding along would wait that long for its
@@ -3460,6 +3486,12 @@ const RadBatch* Scheduler::step(int* status) {
             budget -= s.sched_tokens;
             took_.push_back(at);
             ++at;
+            // A second deep restore would make all writers pay for both
+            // transfers. Keep the rest of the queue in admission order.
+            if (pace && mixed_target_active_ && r.n_computed >= 131072 && ds41_text(r)) {
+                capped_at = -1;
+                break;
+            }
         }
         if (!took_.empty()) {
             for (size_t i : took_) queue_insert(running_, waiting_[i]);
@@ -3488,7 +3520,7 @@ const RadBatch* Scheduler::step(int* status) {
         if (cfg_.busy_prefill_chunk > 0) limit = std::min(limit, std::max(had, cfg_.busy_prefill_chunk));
         if (mixed_target_active_ && mixed_target_.cap() > 0) {
             const int64_t other = std::max<int64_t>(0, mixed_target_prefill_planned_ - had);
-            const int64_t left = std::max<int64_t>(0, mixed_target_.cap() - other);
+            const int64_t left = std::max<int64_t>(0, mixed_allowance_ - other);
             limit = std::min(limit, std::max(had, left));
         }
         int64_t ckpt = -1;
@@ -3647,6 +3679,8 @@ const RadBatch* Scheduler::step(int* status) {
         }
         if (any_pf) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
+        if (pace && any_pf && continues && writers > 0)
+            interleave_left_ = std::max<int64_t>(1, interleave_left_);
         if (held_prefill_ > 0) ++m_.steps_held;
     }
     for (const StepEntry& e : plan_.e)
@@ -4433,6 +4467,18 @@ void Scheduler::step_finished() {
     /* The window ages by all elapsed time, idle included; only the busy part is added as time the
      * tokens took. */
     const double aged = std::chrono::duration<double>(step_end - last_step_at_).count();
+    // The just-completed mixed step can cost much more than the previous
+    // short one. Charge its actual time before issuing the next prefill.
+    if (pace_prefill() && interleave_left_ > 0 && plan_.phase == RAD_PHASE_MIXED) {
+        bool deep = false;
+        int prompts = 0;
+        for (const auto& row : plan_.e) if (row.is_prefill) {
+            deep |= row.ctx_len >= 131072;
+            ++prompts;
+        }
+        interleave_left_ = ds41_pacing::turns(ns * 1e-9, ema_decode_s_, cfg_.prefill_interleave_share,
+                                              deep, kInterleaveAutoMax, prompts, plan_.n_seq_decode);
+    }
     /* --prefill-interleave auto's two step costs (interleave_steps). */
     if (wall > 0 && cfg_.prefill_interleave < 0)
         step_cost_locked(plan_.phase != RAD_PHASE_DECODE, wall);

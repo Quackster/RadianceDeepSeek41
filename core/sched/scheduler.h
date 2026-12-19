@@ -1092,6 +1092,8 @@ private:
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
+    int64_t         mixed_allowance_ = 0;
+    bool            pace_prefill() const;
     /* Aggregate prefill rows already admitted to this mixed step. The learned cap is a budget
      * for the step, not a per-request allowance. */
     int64_t         mixed_target_prefill_planned_ = 0;
