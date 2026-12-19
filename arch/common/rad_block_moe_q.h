@@ -360,6 +360,8 @@ struct MoeQ {
         /* Serve OCP MXFP4 experts as stored rather than refusing them by name (ERNIE-5.5's W4A8
          * QAT routed experts). Set by the plugin before probe(). */
         int     allow_mxfp4  = 0;
+        // A BF16 residual stream can feed quantised experts without an upstream quantiser.
+        int     quantize_expert_input = 0;
         /* Optional external calibration tap run after down and before gather. */
         struct CalibExpHook {
             void (*fn)(RadCtx*, void*, int, int64_t, int64_t, const MoeQ&) = nullptr;
@@ -1887,6 +1889,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
     if (!gin_q || !gin_s || g.n_embd % gin_g) return RAD_E_INVAL;
+    if (c.quantize_expert_input && c.expert_mx) {
+        if (rot || a8 || !w.h.ue8m0) return RAD_E_INVAL;
+        op_hq = decl_trunk_quant(b, c.rows, g.n_embd, w.h);
+        if (!op_hq) return RAD_E_UNSUPPORTED;
+    }
     /* An E4M3 activation at another group than 128 (MXFP8's 32) is read by the MXFP4 GEMM alone,
      * which takes `a_group` 32 (libr4d's moe_gemm_mxfp4a8); the down projection's input likewise. */
     const int64_t dn_g = (a8 && !down_codebook_fp8) ? (int64_t)RAD_SCALE_GROUP : w.eff.group;
@@ -1980,7 +1987,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
     if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
     if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
-    RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
+    // This arm writes quantised activations even in a BF16 residual stream.
+    Geom expert_geom = g;
+    if (c.quantize_expert_input) expert_geom.w_bf16 = false;
+    RAD_ARCH_TRY(gq_exp.declare(b, expert_geom, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha));
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
