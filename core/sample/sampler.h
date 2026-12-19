@@ -139,6 +139,23 @@ struct SamplerConfig {
 
 class Sampler {
 public:
+    // One root row per sequence and one bound state per proposed token.
+    // A mixed step containing any unbound request keeps the full width.
+    static constexpr int64_t compact_width = 32, compact_rows = 24;
+    static bool compact_traversal(const DeviceSampleParams* params, int64_t rows,
+                                  int64_t bound, size_t sequences) {
+        if (!params || !sequences || sequences > 8 || rows < 2 || rows > compact_rows ||
+            rows < 2 * (int64_t)sequences || bound != rows - (int64_t)sequences)
+            return false;
+        for (int64_t i = 0; i < rows; ++i) {
+            const auto& p = params[i];
+            if (p.top_k < 2 || p.top_k > compact_width || !(p.temp > 0.f)) return false;
+        }
+        return true;
+    }
+    bool has_compact_traversal() const { return short_.ids != RAD_NULL_HANDLE; }
+    void disable_compact_traversal() { short_ = {}; }
+
     Sampler() = default;
     ~Sampler();
 
@@ -303,7 +320,6 @@ private:
     // A narrow alternative for a short, coupled traversal. The normal
     // candidate width still governs request admission and logprobs.
     struct ShortCandidates {
-        static constexpr int64_t width = 32, rows = 6;
         rad_buf ids = RAD_NULL_HANDLE, vals = RAD_NULL_HANDLE;
         rad_buf pairs = RAD_NULL_HANDLE, gathered = RAD_NULL_HANDLE;
         rad_op gather = RAD_NULL_HANDLE, merge = RAD_NULL_HANDLE;

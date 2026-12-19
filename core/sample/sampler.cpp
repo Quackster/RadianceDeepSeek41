@@ -344,9 +344,9 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     }
 
     short_ = {};
-    if (trav_ && vocab_parallel() && ncand > ShortCandidates::width) {
-        constexpr int64_t width = ShortCandidates::width;
-        const int64_t m = std::min<int64_t>(rows, ShortCandidates::rows);
+    if (trav_ && vocab_parallel() && ncand > compact_width) {
+        constexpr int64_t width = compact_width;
+        const int64_t m = std::min<int64_t>(rows, compact_rows);
         RadParam pc[] = {
             RadParam{ "M", RAD_P_RANGE, 1, m, nullptr },
             RadParam{ "n_cand", RAD_P_INT, width, 0, nullptr },
@@ -1428,14 +1428,10 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     // Each rank contributes at most top_k live entries. Make the collective
     // choice from the same staged request metadata on every rank. Keep the
     // full planes for unrestricted top-k, extra filters and logprob readback.
-    bool compact = short_.ids && n_seq_ <= ShortCandidates::rows && cur_stage_ == params_stage_ &&
-                   any_couple_ && couple_build_.rows == n_seq_ - 1 && couple_build_.seqs.size() == 1 &&
-                   !any_greedy && !any_mask && !any_penalty && !any_dry && !any_ngram &&
-                   !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty();
-    for (int64_t i = 0; compact && i < n_seq_; ++i) {
-        const auto& p = cur_stage_[i];
-        compact = p.top_k >= 2 && p.top_k <= ShortCandidates::width && p.temp > 0.f;
-    }
+    const bool compact = has_compact_traversal() && cur_stage_ == params_stage_ &&
+        any_couple_ && any_chain && !any_greedy && !any_mask && !any_penalty && !any_dry &&
+        !any_ngram && !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty() &&
+        compact_traversal(cur_stage_, n_seq_, couple_build_.rows, couple_build_.seqs.size());
     if (compact) {
         const auto& f = short_;
         const auto ci = opd_rows(f.ids, n_seq_), cv = opd_rows(f.vals, n_seq_);
