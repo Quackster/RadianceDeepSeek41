@@ -255,6 +255,58 @@ TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
                         4, D, false);
             }
 }
+TEST(ds41_vision_short_segment_keeps_reference_rounding_in_mixed_batches) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin gpu;
+    gpu.open_named_or_throw("libr4d", false);
+    auto kernel = find_op(gpu, "embed_attn", 64);
+    constexpr int short_n = 2048, long_n = 2049, rows = short_n + long_n;
+    constexpr int width = 16 * 64, pitch = 3 * width;
+    Buffer qkv(RAD_BF16, rows, pitch);
+    qkv.fill(73);
+    RadStreamGuard stream;
+    RadDevPool pool;
+    auto* base = static_cast<uint16_t*>(pool.put(qkv.t.data, 2 * rows * pitch, stream));
+    RadDevScratch scratch(256), output(2 * rows * (width + 1));
+    auto run = [&](int offset, int n, std::vector<int> cu, int ld,
+                   std::vector<uint16_t>& result) {
+        auto* q = base + offset * pitch;
+        RadTensor t[] = {
+            rad_tensor_2d(q, RAD_BF16, n, width, pitch),
+            rad_tensor_2d(q + width, RAD_BF16, n, width, pitch),
+            rad_tensor_2d(q + 2 * width, RAD_BF16, n, width, pitch),
+            rad_tensor(pool.put(cu.data(), cu.size() * sizeof(int), stream), RAD_I32,
+                       {static_cast<int64_t>(cu.size())}),
+            rad_tensor_2d(output.data, RAD_BF16, n, width, ld)};
+        RadParam p[] = {RAD_INT("M", n), RAD_INT("head_dim", 64), RAD_INT("gqa", 1),
+                        RAD_INT("causal", 0), RAD_INT("max_seqlen", n), RAD_STR("dtype", "bf16")};
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 5;
+        a.p = p;
+        a.n_p = 6;
+        a.scratch = scratch.data;
+        a.scratch_bytes = scratch.bytes;
+        result.assign(n * ld, 0xffff);
+        REQUIRE_OK(output.upload(result.data(), 2 * n * ld, stream));
+        REQUIRE_OK(kernel->launch(&a, stream));
+        REQUIRE_OK(output.download(result.data(), 2 * n * ld, stream));
+        REQUIRE_OK(rad_stream_sync(stream));
+    };
+    // Odd output pitch forces the scalar path independently of segment selection.
+    std::vector<uint16_t> ref, small, large, both;
+    run(0, short_n, {0, short_n}, width + 1, ref);
+    run(0, short_n, {0, short_n}, width, small);
+    run(short_n, long_n, {0, long_n}, width, large);
+    run(0, rows, {0, short_n, rows}, width, both);
+    for (int i = 0; i < short_n; ++i)
+        REQUIRE(std::equal(ref.data() + i * (width + 1), ref.data() + i * (width + 1) + width,
+                           small.data() + i * width));
+    CHECK(std::equal(small.begin(), small.end(), both.begin()));
+    CHECK(std::equal(large.begin(), large.end(), both.begin() + short_n * width));
+    CHECK(std::find(both.begin(), both.end(), uint16_t(0xffff)) == both.end());
+}
+
 TEST(nemotron35_device_1b_exact_attention_head_geometry) {
     if (!rad_has_device()) SKIP("explicit R9700 card run required");
     const int M = 49, D = 128, H = 24, G = 3;

@@ -28,7 +28,11 @@ __global__ void validate_cu(const int* x, int64_t stride, int M, int extra, int 
   *valid = 1;
 }
 
-template <int D>
+// Keep small packed vision segments on the reference BF16 path. A segment
+// must take the same path alone and when batched with a larger image.
+constexpr int kVisionScalarLimit = 2048;
+
+template <int D, bool ShortOnly = false>
 __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_t* k,
                                                 const uint16_t* v, uint16_t* out, const int* cu,
                                                 int64_t cus, int M, int H, int G, int64_t ql,
@@ -38,6 +42,9 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
   using BF = DT16<0>;
   const int lane = threadIdx.x, c = lane & 15, h = lane >> 4;
   const int begin = cu[(int64_t)blockIdx.z * cus], end = cu[(int64_t)(blockIdx.z + 1) * cus];
+  if constexpr (ShortOnly) {
+    if (end - begin > kVisionScalarLimit) return;
+  }
   const int qi = blockIdx.x * 16 + c, head = blockIdx.y, kh = head / G;
   if ((int)blockIdx.x * 16 >= end - begin) return;
   const int qr = begin + min(qi, end - begin - 1);
@@ -154,7 +161,7 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
     const void* q, const void* k, const void* v, void* o,
     const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
     float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
-    const int* valid, RadStream stream);
+    const int* valid, int skip_through, RadStream stream);
 
 extern "C" int64_t r4d_nemotron_scratch(const RadArgs*) {
   return 4;
@@ -181,8 +188,8 @@ extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream stream) {
                      cu.stride[0], (int)M, (int)S, (int)limit, (int*)a->scratch);
   if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
   dim3 grid((limit + 15) / 16, H, S);
-#define LAUNCH(DIM)                                                                                \
-  hipLaunchKernelGGL((attention<DIM>), grid, dim3(32), 0, (hipStream_t)stream,                     \
+#define LAUNCH(DIM, SHORT)                                                                         \
+  hipLaunchKernelGGL((attention<DIM, SHORT>), grid, dim3(32), 0, (hipStream_t)stream,              \
                      (const uint16_t*)q.data, (const uint16_t*)k.data, (const uint16_t*)v.data,    \
                      (uint16_t*)o.data, (const int*)cu.data, cu.stride[0], (int)M, (int)H, (int)G, \
                      q.stride[0], k.stride[0], v.stride[0], o.stride[0], sc,                       \
@@ -192,14 +199,27 @@ extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream stream) {
         (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
     const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
     if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+      const bool packed_vision = H == 16 && G == 1 && q.stride[0] == 3 * H * D &&
+                                 k.stride[0] == q.stride[0] && v.stride[0] == q.stride[0];
+      if (packed_vision && limit <= kVisionScalarLimit) {
+        LAUNCH(64, false);
+        return finish();
+      }
+      // Segment lengths live on device. Issue disjoint grids on the same
+      // stream without reading the offsets back or synchronizing the host.
+      if (packed_vision && S > 1) {
+        grid.x = (kVisionScalarLimit + 15) / 16;
+        LAUNCH(64, true);
+        if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+      }
       return r4d_embed_attn_h64_wmma_launch(
           q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)H, (int)G,
           (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
-          (const int*)a->scratch, stream);
+          (const int*)a->scratch, packed_vision ? kVisionScalarLimit : 0, stream);
     }
-    LAUNCH(64);
+    LAUNCH(64, false);
   } else {
-    LAUNCH(128);
+    LAUNCH(128, false);
   }
 #undef LAUNCH
   return finish();
