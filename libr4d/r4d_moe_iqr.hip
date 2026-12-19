@@ -380,7 +380,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx) {
         const bool short_runs = (mode & kShortRuns) != 0;
         if (short_runs && jrun >= moe_run_slots((uint32_t)off[0], live, r0, rN)) return;
         if (wave == 0u) {
-            if (short_runs)
+            if (n_expert <= 64u)
                 moe_iqr_find_run<2u>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
             else if (n_expert <= 256u)
                 moe_iqr_find_run<8u>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
@@ -882,12 +882,6 @@ constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
     return (L == 16u && bits >= 3u && bits <= 6u) || low_pack_form(bits, L);
 }
 
-static bool low_pack_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("RADIANCE_DS41_PACKED");
-        return v && !std::strcmp(v, "1");
-    }();
-    return enabled;
 }
 
 struct Launch {
@@ -1142,22 +1136,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
              * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
             g.gx = (uint32_t)T;
             if (T <= 64 && ds41_projection(N, K, parts, n_expert, top_k)) {
-                static const unsigned option = [] {
-                    const char* v = std::getenv("RADIANCE_DS41_SHORT_RUNS");
-                    if (v && !std::strcmp(v, "2")) return kShortRuns | kCompactRuns;
-                    return v && !std::strcmp(v, "1") ? kShortRuns : 0u;
-                }();
-                g.mode |= option;
-                if (option & kCompactRuns) g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
-                if (option) {
-                    static std::atomic<bool> said{false};
-                    if (!said.exchange(true))
-                        std::fprintf(stderr,
-                                     "[r4d] DS41 short runs engaged: N=%lld K=%lld parts=%lld "
-                                     "experts=%lld top_k=%lld routed_rows=%lld mode=%u\n",
-                                     (long long)N, (long long)K, (long long)parts,
-                                     (long long)n_expert, (long long)top_k, (long long)T, option);
-                }
+                g.mode |= kShortRuns | kCompactRuns;
+                g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
             }
             /* The band's one launch has a chained form; the run map's two launches stay plain. */
             g.chain = r4d_geti_or(a, "chain", 0) != 0;
@@ -1178,7 +1158,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
         const bool low = low_pack_form(fm.bits, fm.L);
         const bool eligible = !low || pin == kPackTiles ||
-            (low_pack_shape(N, K, parts, n_expert, top_k, T) && low_pack_enabled());
+            low_pack_shape(N, K, parts, n_expert, top_k, T);
         g.packed = pack_map_form(fm.bits, fm.L) && eligible &&
                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
@@ -1187,15 +1167,6 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
         const uint32_t auto_pt = (!low && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
-        if (low && g.packed && low_pack_enabled()) {
-            static std::atomic<bool> said{false};
-            if (!said.exchange(true))
-                std::fprintf(stderr,
-                             "[r4d] DS41 packed IQR map engaged: N=%lld K=%lld parts=%lld "
-                             "experts=%lld top_k=%lld routed_rows=%lld tiles=%u\n",
-                             (long long)N, (long long)K, (long long)parts,
-                             (long long)n_expert, (long long)top_k, (long long)T, g.pack_tiles);
-        }
         int rc;
         if (g.packed) {
             cap = capp;

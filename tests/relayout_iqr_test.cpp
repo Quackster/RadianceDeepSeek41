@@ -420,6 +420,90 @@ TEST(iqr_moe_compact_runs_cover_every_offset_window) {
     CHECK_EQ(mismatches, 0);
 }
 
+TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
+    using r4d_iqr::moe_parts_fit;
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 24, 6));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 384, 6));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 385, 6));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 22, 3));
+    CHECK(moe_parts_fit(4608, 5120, 2, 512, 128, 3));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 129, 3));
+    CHECK(moe_parts_fit(5120, 2304, 1, 1024, 22, 3));
+    CHECK(moe_parts_fit(5120, 2304, 1, 1024, 36, 6));
+    CHECK(!moe_parts_fit(5120, 2304, 1, 2048, 22, 3));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 512, 24, 4));
+    CHECK(!moe_parts_fit(4608, 5120, 2, 1024, 24, 6));
+    CHECK(!moe_parts_fit(4608, 2048, 2, 512, 24, 6));
+    CHECK(!moe_parts_fit(4096 + 16, 5120, 2, 512, 24, 6));
+    CHECK(moe_parts_fit(4096, 2048, 2, 512, 512, 8));
+    /* Nine full runs, including the fifth whose middle is the part boundary. */
+    check_form({ kTrellisMad, 1, 1, 15, true, 512 }, 4608, 5120);
+    check_form({ kTrellisMad, 2, 1, 15, true, 512 }, 4608, 5120);
+    check_form({ kTrellisMad, 2, 1, 15, true, 1024 }, 5120, 2304);
+    check_form({ kTrellisMad, 3, 1, 16, true, 1024 }, 5120, 2304);
+}
+
+TEST(iqr_moe_low_rate_packed_map_scope) {
+    using r4d_iqr::ds41_projection;
+    using r4d_iqr::low_pack_form;
+    using r4d_iqr::low_pack_shape;
+    CHECK(low_pack_form(1, 15));
+    CHECK(low_pack_form(2, 15));
+    CHECK(low_pack_form(2, 16));
+    CHECK(!low_pack_form(1, 16));
+    CHECK(!low_pack_form(3, 16));
+    CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
+    CHECK(low_pack_shape(5120, 2304, 1, 36, 6, 6 * 8192));
+    /* A rank's window of 64 (six ranks), 96 (four) or the whole 384 (one) is the same shape
+     * claim: the count sizes the run search and the map's entry bound, it does not bound them. */
+    CHECK(low_pack_shape(4608, 5120, 2, 64, 6, 6 * 4096));
+    CHECK(low_pack_shape(4608, 5120, 2, 96, 6, 6 * 4096));
+    CHECK(low_pack_shape(4608, 5120, 2, 384, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096 - 1));
+    CHECK(!low_pack_shape(4608, 5120, 2, 385, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 2, 0, 6, 6 * 4096));
+    CHECK(!low_pack_shape(4608, 5120, 1, 24, 6, 6 * 4096));
+    CHECK(!low_pack_shape(5120, 2304, 1, 36, 4, 6 * 8192));
+    CHECK(!low_pack_shape(5120, 2560, 1, 36, 6, 6 * 8192));
+
+    /* The short-run band's own gate: same shapes, and the count is a window again. The drafter's
+     * top three stays out of both, whatever the window. */
+    CHECK(ds41_projection(4608, 5120, 2, 64, 6));
+    CHECK(ds41_projection(4608, 5120, 2, 96, 6));
+    CHECK(ds41_projection(5120, 2304, 1, 96, 6));
+    CHECK(ds41_projection(5120, 2304, 1, 384, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 385, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 0, 6));
+    CHECK(!ds41_projection(4608, 5120, 2, 32, 3));
+    CHECK(!ds41_projection(4608, 5120, 3, 96, 6));
+}
+
+TEST(iqr_moe_compact_runs_cover_every_offset_window) {
+    /* Include empty cohorts, nonzero starting rows, partial tiles, and a tail
+     * of dropped rows. One distinct expert per row maximizes the run count.
+     * Any histogram merging adjacent rows uses a prefix of these slots. */
+    int windows = 0, mismatches = 0;
+    for (unsigned t = 1; t <= 64; ++t)
+        for (unsigned first = 0; first <= t; ++first)
+            for (unsigned live = first; live <= t; ++live) {
+                ++windows;
+                for (unsigned r0 = 0; r0 < t; r0 += 16) {
+                    const unsigned rN = std::min(t, r0 + 16);
+                    unsigned want = 0, seen[16]{};
+                    for (unsigned r = r0; r < rN; ++r)
+                        if (r >= first && r < live) ++want;
+                    const unsigned slots = r4d_iqr::moe_run_slots(first, live, r0, rN);
+                    if (slots > 16) { ++mismatches; continue; }
+                    for (unsigned x = 0; x < 4; ++x)
+                        for (unsigned j = x; j < slots; j += 4) ++seen[j];
+                    for (unsigned j = 0; j < 16; ++j)
+                        if (seen[j] != (j == 0 || j < want ? 1u : 0u)) ++mismatches;
+                }
+            }
+    CHECK_EQ(windows, 47904);
+    CHECK_EQ(mismatches, 0);
+}
+
 /* The trellis tile at every CPU level this host has: each level's vector unpack, transpose and
  * pack against the same reference. */
 TEST(iqr_relayout_trellis_matches_at_every_cpu_level) {
