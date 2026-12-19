@@ -31,6 +31,7 @@
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
 #include "sched/derive.h"
+#include "sched/dspark_depth.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
@@ -1086,6 +1087,7 @@ private:
      * the next round or ends the chain. depth_of_[i] is drafting row i's final depth, which
      * expect_draft, set_draft and the coupling's bind all take in place of the rounds that ran. */
     DraftDepthCfg depth_cfg_;
+    std::vector<DSparkHistory> dspark_history_;  /* per physical slot, keyed by live sequence */
     RadEvent      depth_ev_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool          depth_issued_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
