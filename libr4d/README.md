@@ -125,26 +125,22 @@ The output split at row 2304 preserves the trellis state across the midpoint
 for the main model (top six, up to 384 experts) and DSpark (top three,
 up to 128 experts). The 5120 × 2304 down weights have five 1024-row runs.
 
-Two independent opt-ins select different grids at top six with up to 384
-local experts (64 on six ranks, 96 on four, the whole trunk on one). They
-apply to that gate and up projection and the 5120 × 2304 down projection. Set
-them before launching a fresh process.
+Two grids engage automatically at top six with up to 384 local experts
+(64 on six ranks, 96 on four, the whole trunk on one). They apply to that
+gate and up projection and the 5120 × 2304 down projection; no environment
+switch is required.
 
-| Setting | Grid |
+| Grid | When |
 | --- | --- |
-| `RADIANCE_DS41_PACKED=1` | Starting at 4096 tokens, share a weight decode across eight 16-row tiles for U1/L15, U2/L15 and U2/L16. Keep the usual scratch and address checks. |
-| `RADIANCE_DS41_SHORT_RUNS=1` | For decode steps up to 64 routed slots, search two expert offsets per lane and skip impossible runs. |
-| `RADIANCE_DS41_SHORT_RUNS=2` | Also issue four workgroups per 16-row tile and weight tile group. Each workgroup handles further runs at a stride of four. |
+| Packed prefill map | Starting at 4096 routed rows, share a weight decode across eight 16-row tiles for U1/L15, U2/L15 and U2/L16. Keep the usual scratch and address checks. |
+| Compact decode runs | For decode steps up to 64 routed slots, search two expert offsets per lane and skip impossible runs; issue four workgroups per 16-row tile and weight tile group, each handling further runs at a stride of four. |
 
 Run the device checks on an available RDNA4 card. The selftest compares the
 routed GEMM against the dense row, checks packed output bytes against the
 run map and checks the prefix at a checkpoint split.
 
 ```sh
-for mode in 0 1 2; do
-    RADIANCE_DS41_SHORT_RUNS=$mode RADIANCE_DS41_PACKED=1 \
-        r4d_selftest /path/to/libr4d.so --case moe_gemm_iqr || exit 1
-done
+r4d_selftest /path/to/libr4d.so --case moe_gemm_iqr
 ```
 
 ## Measuring W4 and BF16 decode GEMMs

@@ -12,10 +12,10 @@ Test dynamic placement separately using the [placement settings](GUIDE.md). Chec
 
 ## Component checks
 
-* Compare the stock graph against each of `RADIANCE_DS41_QKV_SHARD=1`, `RADIANCE_DS41_SPLIT_INDEX=1` and `RADIANCE_DS41_ROUTE_ROWS=1` separately. Include uneven batches and ranks with no attention work.
-* Test `RADIANCE_DS41_AR_PCN6=1` on six peer-connected devices at 1, 32 and 33 rows. Compare every rank with the ordinary reduction and post-collapse normalization. Include fallback cases.
+* Compare the stock graph against `RADIANCE_DS41_QKV_SHARD=1` and `RADIANCE_DS41_SPLIT_INDEX=1`, and check automatic row-split prefill routing separately. Include uneven batches and ranks with no attention work.
+* Test the fused mHC post-collapse all-reduce on six peer-connected devices on the exact wire at 1, 32 and 33 rows. Compare every rank with the ordinary reduction and post-collapse normalization. Include fallback cases.
 * Check the [libr4d dispatch tests](../libr4d/README.md) for packed prefill and short decode runs. Verify gate/up seams and expert offsets for both top-six and top-three routing.
-* Compare `RADIANCE_DS41_QB_NORM=1`, `RADIANCE_DS41_DEDUP_Q=1` and `RADIANCE_DS41_DSP_FUSE=1` against unfused logits and proposals. For coupled verification use spechub with draft coupling enabled and dspark-walk disabled. The optional `RADIANCE_DS41_DSPARK_CAND` override must be even on multiple ranks and between 1 and 32.
+* Compare the default fused Q-B norm, quantized activation reuse and DSpark post-collapse fusion against unfused logits and proposals where a fallback is available. For coupled verification use spechub with draft coupling enabled and dspark-walk disabled. The optional `RADIANCE_DS41_DSPARK_CAND` override must be even on multiple ranks and between 1 and 32.
 * Use matched seeds for sampled output and compare proposal acceptance by position. Check greedy token IDs, restored prefixes and long-context retrieval. Measure cold prompt throughput separately from decode and exclude prefix reuse.
 
 See the [single-card sparse kernel measurements](DEEPSEEK41-SPARSE.md) for output parity and timing data.
@@ -29,7 +29,7 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | `--prefill-map-cold` | Two successive text chunks of at least 2,048 tokens. Change the subject of the second chunk so new experts can be selected. | Compare routes, staged bytes, device reads over the link and total prefill time. |
 | Cold-chunk balance | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. The first and final chunks balance automatically when a staging ring is active. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
 | `RADIANCE_DS41_SPLIT_INDEX=1` | Compare 2,048, 4,096 and 8,192 rows against an ineligible uneven height. | Check selected positions after the gather and rank participation, including ranks 4 and 5. |
-| `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at TP2, TP4 and TP6. | Compare selected IDs and weights after removing rank padding. |
+| Automatic row-split routing | Run 1,023, 1,024, 4,097 and 8,192 rows at TP2, TP4 and TP6. | Compare selected IDs and weights after removing rank padding. |
 | `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including the native gather and both pitched copies. |
 
 ## Reusing shared text prefixes
@@ -131,9 +131,9 @@ The proof rig pins `embedding-placement: ram` and uses a 2,048 MiB host margin. 
 |---|---|
 | `RADIANCE_DS41_PACK_KV=1` | Bit-identical token IDs and logprobs on all five probes; KV cache 433.80 → 225.77 MiB, weights budget unchanged at 10.11 GiB. |
 | `RADIANCE_DS41_PACK_KV=global` | Bit-identical on all five probes; KV cache 433.80 → 383.80 MiB, weights budget unchanged. |
-| `RADIANCE_DS41_ROUTE_ROWS=1` | Bit-identical on all five probes; the boot log declares world 4 with 96 columns per rank. |
-| `RADIANCE_DS41_SHORT_RUNS=2` | Bit-identical on all five probes; the launch log shows the TP4 window taking the short-run path. |
-| `RADIANCE_DS41_PACKED=1` with `SHORT_RUNS=1` | With an 8,192-token checkpoint interval, the packed map engages at 33,366 routed rows with eight tiles. The packaged series is bit-identical on all five probes. One cold sample: prefill 1,674.99 → 1,702.13 tok/s, decode 15.38 → 15.60 tok/s. |
+| Automatic row-split routing | Bit-identical on all five probes; the boot log declares world 4 with 96 columns per rank. |
+| Automatic compact short-run decode | Bit-identical on all five probes; the TP4 window takes the short-run path. |
+| Automatic packed low-rate map | With an 8,192-token checkpoint interval, the packed map engages at 33,366 routed rows with eight tiles. The packaged series is bit-identical on all five probes. One cold sample: prefill 1,674.99 → 1,702.13 tok/s, decode 15.38 → 15.60 tok/s. |
 | `expert-fast-adapt` + `expert-early-promote` | Boots with 96 experts per rank, shadow caps 13/27/11/5 on rank 0, 2.10 GiB of seeded resident host copies and 0 B on disk. Early promotion engages at TP4 on step 1 with six decode rows; token IDs and logprobs match the five-draft baseline on all five probes. |
 | `RADIANCE_DS41_PACK_KV=window` | Tokens match, but the largest logprob delta is 0.290 on the probes. This mode is not parity-safe on the published 1214 checkpoint; use `1` or `global` for the parity-preserving layouts. |
 

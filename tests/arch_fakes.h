@@ -1308,6 +1308,7 @@ std::unique_ptr<Kit> query_pass(const RadBuilder& bld, int64_t n_seq, int64_t bl
             k->out.push_back((int32_t)(s * block + block - steps + i));
     k->b.out_ids = k->out.data();
     k->b.n_out = (int64_t)k->out.size();
+    k->b.seq_ids = k->sidx.data();
     return k;
 }
 
