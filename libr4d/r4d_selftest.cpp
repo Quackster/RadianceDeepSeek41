@@ -11793,7 +11793,7 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
 /* index_score at M rows of H index heads over NE compressed keys. */
 void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600, bool fp4 = false) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
-    const int64_t D = 128, P0 = 2000;
+    const int64_t D = 128, P0 = std::max<int64_t>(2000, NE * ratio + 100);
     const std::vector<int32_t> perm = perm_of(NE);
     const Caches c = store(pl, "index keys", fp4 ? RAD_KVF_E2M1_UE8M0_32 : RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
     if (!c.ok) return;

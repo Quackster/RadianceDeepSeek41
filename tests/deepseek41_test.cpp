@@ -428,7 +428,7 @@ TEST(ds41_trunk_order_checks_every_layer_and_rejects_malformed_files) {
     check(RAD_E_IO);
 }
 
-TEST(ds41_packed_cache_declares_separate_row_widths) {
+TEST(ds41_packed_cache_rows_are_rank_independent) {
     struct Env {
         const char* key = "RADIANCE_DS41_PACK_KV";
         bool existed = std::getenv(key) != nullptr;
@@ -436,34 +436,38 @@ TEST(ds41_packed_cache_declares_separate_row_widths) {
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
     unsetenv(env.key);
-    for (int world : {2, 4, 6}) {
-        Ds41Meta dm(2, false, true, 40, false, 3, 5);
-        dm.meta.n_expert = 384;
-        for (size_t i = 0; i < dm.k.size(); ++i)
-            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "384";
-        RadBuilder b;
-        b.kv_block = 2;
-        ds41_encs(b);
-        auto c = ds41_ctx(RAD_F8E4M3, 0, world);
-        c.max_spec = 5;
-        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
-        std::map<std::string, const RecKV*> groups;
-        for (const auto& g : b.kv_groups) groups[g.name] = &g;
-        for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
-            REQUIRE(groups.count(key));
-            CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+    std::map<int, int> full;
+    for (const int world : { 1, 2, 4, 6 })
+        for (int rank = 0; rank < world; ++rank) {
+            Ds41Meta dm(2, false, true, 40, false, 3, 5);
+            dm.meta.n_expert = 72;
+            for (size_t i = 0; i < dm.k.size(); ++i)
+                if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            auto c = ds41_ctx(RAD_F8E4M3, rank, world);
+            c.max_spec = 5;
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+            std::map<std::string, const RecKV*> groups;
+            for (const auto& g : b.kv_groups) groups[g.name] = &g;
+            for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
+                REQUIRE(groups.count(key));
+                CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+            }
+            CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
+            CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
+            CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
+            CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
+            int packed = 0;
+            for (const auto& o : b.ops) {
+                if (o.op == "attn_sparse_sink_packed") ++packed;
+                CHECK(o.op != "attn_sparse_sink");
+            }
+            if (rank == 0) full[world] = packed;
+            CHECK(packed == 0 || packed == full[world]);
+            if (rank == 0) CHECK(packed >= 43);
         }
-        CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
-        CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
-        CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
-        CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
-        int count = 0;
-        for (const auto& o : b.ops) {
-            if (o.op == "attn_sparse_sink_packed") ++count;
-            CHECK(o.op != "attn_sparse_sink");
-        }
-        CHECK(count >= 43);
-    }
 }
 
 static RadEncoding ds41_trellis(int bits) {
