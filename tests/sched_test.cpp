@@ -5207,6 +5207,31 @@ static void share_fixture(Fixture& f, int64_t mode) {
 
 /* With `off`, once the long prefill owns the step a newly arriving request is not even admitted
  * until it ends. */
+TEST(deepseek_cold_prefill_finishes_one_short_tail_only_among_peers) {
+    for (int mode : {0, 1, 2, 3}) {
+        Fixture f(8192, 64, 8192, 32768);
+        if (mode != 1) f.prog.meta.arch_id = "deepseek41";
+        f.cfg.checkpoint_interval = 8192;
+        f.cfg.max_seqs = 8;
+        f.cfg.mixed_step_target_ms = 920;
+        f.cfg.prefill_interleave = -1;
+        f.cfg.busy_prefill_chunk = 2048;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        f.submit(mode == 3 ? 9000 : 24000, 256, mode == 2 ? 1 : 0);
+        const auto tail = f.submit(9000, 128);
+        f.step_commit();
+        REQUIRE(f.sch.step() != nullptr);
+        const auto& rows = f.sch.plan().e;
+        if (mode == 0) {
+            REQUIRE_EQ(rows.size(), 1u);
+            CHECK_EQ(rows.front().seq, tail);
+            CHECK_EQ(rows.front().n_tokens, 8192 - 2048);
+        } else {
+            CHECK_EQ(rows.size(), 2u);
+        }
+    }
+}
+
 TEST(off_a_long_prefill_keeps_a_new_request_out_of_every_step) {
     Fixture f;
     share_fixture(f, /*off=*/0);

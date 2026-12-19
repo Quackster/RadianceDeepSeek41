@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <string>
+#include <string_view>
 
 namespace rad {
 
@@ -3003,6 +3004,47 @@ const RadBatch* Scheduler::step(int* status) {
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
+    }
+
+    // With only cold prompts running, finish a short tail before sharing
+    // another tile with long prompts. Re-evaluate on every step so arrivals
+    // and the first decode immediately restore the ordinary scheduling path.
+    if (cfg_.prefill_interleave < 0 && cfg_.mixed_step_target_ms > 0 &&
+        !any_decoding && waiting_.empty() && running_.size() >= 2 && enc_want_.empty() &&
+        !tree_ && cfg_.prefill_span == 1 && cfg_.long_prefill_token_threshold == 0 &&
+        geo_.quantum > 0 && 4096 % geo_.quantum == 0 && geo_.span == 1 && !geo_.exact && geo_.checkpoints() &&
+        !geo_.window_ckpt && !prog_->encoder.bidirectional && budget >= 4096 && budget <= 8192 &&
+        prog_->meta.arch_id && std::string_view(prog_->meta.arch_id) == "deepseek41") {
+        int32_t candidate = -1;
+        int64_t shortest = INT64_MAX, longest = 0;
+        for (int32_t slot : running_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || !s.running || s.exporting || s.export_busy()) {
+                candidate = -1;
+                break;
+            }
+            const Request& r = *s.req;
+            const int64_t end = s.seq_len(), left = end - r.n_computed;
+            if (r.priority != reqs_[(size_t)running_.front()]->req->priority ||
+                r.n_cached || end < 8192 || left <= 0 || r.n_computed <= 0 ||
+                r.n_computed % geo_.quantum || end != (int64_t)r.prompt.size() ||
+                r.media || r.embed || r.score || r.token_scores || r.parcel_out ||
+                !r.output.empty() || r.checkpoint_at > 0 || kv_->has_runtime_window(r.id)) {
+                candidate = -1;
+                break;
+            }
+            longest = std::max(longest, left);
+            if (left < shortest) {
+                candidate = slot;
+                shortest = left;
+            }
+        }
+        if (candidate >= 0 && shortest < 8192 && longest >= 8192) {
+            const Request& r = *reqs_[(size_t)candidate]->req;
+            if (plan_chunk(r.n_computed, r.n_computed + shortest, budget, nullptr,
+                           r.checkpoint_at, &r) > 0)
+                span_slot = candidate;
+        }
     }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
