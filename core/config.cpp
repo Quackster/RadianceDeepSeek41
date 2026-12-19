@@ -1076,9 +1076,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return c.place_turnover_floor < 0 ? std::string("-1 (32)")
                                                                           : num_s(c.place_turnover_floor); }),
         opt_flag("--expert-fast-adapt",
-                 "use short routing history and scaled shadow caps for DeepSeek V4.1\n"
-                 "                                    expert placement (no disk tier). Use a decode profile\n"
-                 "                                    to seed the history. Off by default", &Config::expert_fast_adapt),
+                 "use short routing history and scaled shadow caps for expert placement\n"
+                 "                                    (no disk tier). Use a decode profile to seed the history.\n"
+                 "                                    Off by default", &Config::expert_fast_adapt),
         opt_flag("--expert-early-promote",
                  "run the placement tick before the next pipelined decode\n"
                  "                                    on one sequence. Adds a host wait. Off by default",

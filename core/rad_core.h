@@ -1179,10 +1179,10 @@ struct Config {
      * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
-    /* --expert-fast-adapt: short-history placement for TP6 top-6 expert parallelism. */
+    /* --expert-fast-adapt: short-history placement and scaled shadow caps for MoE expert tiering. */
     bool    expert_fast_adapt = false;
     /* --expert-early-promote: wait for previous decode work before taking the
-     * next pipelined trunk's residency snapshot. Requires --expert-fast-adapt. */
+     * next pipelined trunk's residency snapshot. */
     bool    expert_early_promote = false;
     /* --prefill-map-cold: on continued prompts, leave pooled experts unused in the preceding
      * chunk at their mapped addresses instead of copying them to the staging ring. */

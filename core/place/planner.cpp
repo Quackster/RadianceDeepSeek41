@@ -724,27 +724,36 @@ int Planner::assign_layer_offload(Plan* p) {
 }
 
 /* --expert-fast-adapt is a decode policy: a short heat history on the trunk layers plus shadow
- * caps sized from the routed traffic this rank actually sees. What it needs of the shape is the
- * model's (40 trunk layers of a 384-expert top-6 router, the rate cohorts the loan weights and
- * caps were measured on) and, from the plan, that this rank owns a whole contiguous window of
- * experts, the same count in every trunk layer. The rank count is not one of its parameters: a
- * replicated router with sharded experts gives every rank the same policy over a wider or narrower
- * histogram, so the window and the caps come from the units, not from a world the pilot ran on.
+ * caps sized from the routed traffic this rank actually sees. What it needs from the plan is a
+ * routed MoE model where this rank owns a contiguous window of whole experts, the same count in
+ * every routed trunk layer. The rank count is not one of its parameters: a replicated router with
+ * sharded experts gives every rank the same policy over a wider or narrower histogram, so the
+ * window and the caps come from the units, not from a fixed world size or model geometry.
  * Anything else -- a sparse window, layers of different widths, static placement, file-backed
  * staging -- leaves the policy off. */
 static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
     const Config& cfg = *in.config;
     const auto& m = in.program->meta;
-    if (!cfg.expert_fast_adapt || !p->dynamic ||
-        m.n_layers != 40 || m.n_expert != 384 || m.n_expert_used != 6)
+    if (!cfg.expert_fast_adapt) return;
+    if (!p->dynamic || m.n_layers <= 0 || m.n_expert <= 0 || m.n_expert_used <= 0) {
+        RAD_INFO("placement: --expert-fast-adapt left off (%s)",
+                 !p->dynamic ? "placement is static" : "model is not a routed MoE");
         return;
+    }
 
     std::vector<int> local((size_t)m.n_layers, 0);
     std::set<int32_t> trunk, draft;
     int32_t top_id = -1;
     for (const MoveUnit& u : p->units) {
         if (u.expert < 0 || u.preplaced()) continue;
-        if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) return;
+        if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) {
+            const char* why = u.access != RAD_ACCESS_CONDITIONAL ? "non-conditional expert unit"
+                              : u.layer < 0 ? "expert unit missing layer index"
+                                            : "expert unit has no slab class";
+            RAD_INFO("placement: --expert-fast-adapt left off (%s on layer %d expert %d)",
+                     why, (int)u.layer, (int)u.expert);
+            return;
+        }
         if (u.layer < m.n_layers) {
             top_id = std::max(top_id, u.expert);
             ++local[(size_t)u.layer];
@@ -758,8 +767,26 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
      * `top_id + 1` of them holds exactly the window [0, top_id]. A window that starts above zero
      * -- a custom split -- is not a window this policy was priced on, and the equality leaves it. */
     const int64_t per = top_id + 1;
-    if (per <= 0) return;
-    for (int n : local) if (n != per) return;
+    if (per <= 0) {
+        RAD_INFO("placement: --expert-fast-adapt left off (no movable trunk experts)");
+        return;
+    }
+    int routed_layers = 0;
+    for (size_t li = 0; li < local.size(); ++li) {
+        const int n = local[li];
+        if (n == 0) continue;
+        if (n != per) {
+            RAD_INFO("placement: --expert-fast-adapt left off (layer %zu has %d experts, "
+                     "expected contiguous window [0, %lld))",
+                     li, n, (long long)per);
+            return;
+        }
+        ++routed_layers;
+    }
+    if (routed_layers == 0) {
+        RAD_INFO("placement: --expert-fast-adapt left off (no routed trunk layers)");
+        return;
+    }
     p->adapt_trunk_layers = (int32_t)m.n_layers;
     RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
              "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
@@ -850,6 +877,8 @@ int Planner::assign_expert_tiered(Plan* p) {
     /* Compute caps once for both sizing passes. Ring and file-tier reserves stay intact. */
     std::vector<int64_t> shadow_caps;
     if (!ssd_) fast_adapt(in_, p, &shadow_caps);
+    else if (in_.config->expert_fast_adapt)
+        RAD_INFO("placement: --expert-fast-adapt left off (file-backed staging active)");
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging

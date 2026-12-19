@@ -20,7 +20,7 @@ public:
     }
 
     static bool ready(int trunk, int routes, bool heat, bool dma) {
-        return trunk == 40 && routes == 43 && heat && dma;
+        return trunk > 0 && routes > 0 && heat && dma;
     }
 
     /* Consume on the very next release. An unrelated model or a different step

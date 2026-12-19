@@ -790,8 +790,9 @@ TEST(early_tiering_accepts_only_a_single_text_decode_on_ready_ranks) {
     x = b; x.n_bidi = 1; rejected(x);
     x = b; x.score_only = 1; rejected(x);
     CHECK(EarlyTiering::ready(40, 43, true, true));
+    CHECK(EarlyTiering::ready(32, 30, true, true));
     CHECK(!EarlyTiering::ready(0, 43, true, true));
-    CHECK(!EarlyTiering::ready(40, 40, true, true));
+    CHECK(!EarlyTiering::ready(40, 0, true, true));
     CHECK(!EarlyTiering::ready(40, 43, false, true));
     CHECK(!EarlyTiering::ready(40, 43, true, false));
 }
