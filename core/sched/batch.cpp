@@ -1796,7 +1796,8 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
     const int64_t enc_dim = enc.patch_dim;
     const int64_t max_segs = enc.max_patches / (enc.merge > 0 ? enc.merge : 1) + 1;
-    int64_t n_patch = 0, n_seg = 0, max_seg = 0;
+    const int64_t max_rows = enc.merge > 0 ? enc.max_patches / enc.merge : enc.max_patches;
+    int64_t n_patch = 0, n_seg = 0, max_seg = 0, n_rows = 0;
     enc_cu_host_[0] = 0;
     enc_seg_h_host_.clear();
     enc_seg_w_host_.clear();
@@ -1815,6 +1816,13 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
                     (long long)(n_seg + p.n_seg), (long long)enc.max_patches, (long long)enc_dim);
             return nullptr;
         }
+        const int64_t part_rows = it.row_at(p.seg0 + p.n_seg) - it.row_at(p.seg0);
+        if (part_rows < 0 || n_rows + part_rows > max_rows) {
+            RAD_ERR("encoder pass: %lld output rows do not fit the declared pass of %lld rows",
+                    (long long)(n_rows + part_rows), (long long)max_rows);
+            return nullptr;
+        }
+        n_rows += part_rows;
         std::memcpy(enc_pix_host_ + n_patch * enc_dim,
                     it.pixels.data() + it.patch_at(p.seg0) * enc_dim,
                     (size_t)(np * enc_dim) * sizeof(uint16_t));

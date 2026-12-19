@@ -293,8 +293,12 @@ struct Ds41Vision {
             total += hh * ww;
             rows += ((hh + merge - 1) / merge) * ((ww + merge - 1) / merge);
         }
-        if (total != n || rows > P / mm) {
+        if (total != n) {
             rad_step_fail(c, "deepseek41: vision grid sizes disagree with patches");
+            return;
+        }
+        if (rows > P / mm) {
+            rad_step_fail(c, "deepseek41: vision pass needs more rows than the tower holds");
             return;
         }
         const auto coord = praw2(batch->enc_coord, RAD_I32, 2, n),

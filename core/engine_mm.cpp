@@ -126,11 +126,11 @@ int Engine::run_encodes() {
     const bool one_seg = sched_.has_running();
 
     std::vector<BatchBuilder::EncoderPart> parts;
-    int64_t np = 0;
-    // Typed spans use zero-padded 3x3 grids. Their merged rows can exceed
-    // the encoder output capacity even when all raw patches would fit.
-    int64_t merged_rows = 0;
-    const int64_t row_cap = enc.span_rows && enc.merge > 0 ? max_p / enc.merge : 0;
+    int64_t np = 0, pass_rows = 0;
+    /* The encoder's declared output holds max_patches / merge rows, not max_patches rows: a
+     * pass must fit its output rows as well as its input patches. Typed spans use zero-padded
+     * 3x3 grids, so several pictures that fit in max_patches can round up past the row capacity. */
+    const int64_t max_rows = enc.merge > 0 ? max_p / enc.merge : max_p;
     int32_t seg_grid = 0;
     int non_sep_segs = 0;
     for (auto& ip : items) {
@@ -165,29 +165,27 @@ int Engine::run_encodes() {
              * of one tile) keeps the ordinary geometry rule below. */
             const bool sep = it.seg_is_sep(seg);
             const int64_t seg_p = it.patch_at(seg + 1) - it.patch_at(seg);
+            const int64_t seg_rows = it.row_at(seg + 1) - it.row_at(seg);
             if (seg_p > max_p) {
                 RAD_ERR("encoder: a segment of %lld patches does not fit a pass of %lld",
                         (long long)seg_p, (long long)max_p);
                 return RAD_E_STATE;
             }
+            if (seg_rows > max_rows) {
+                RAD_ERR("encoder: a segment of %lld output rows does not fit a pass of %lld",
+                        (long long)seg_rows, (long long)max_rows);
+                return RAD_E_STATE;
+            }
             if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
             if (one_seg && !sep && non_sep_segs > 0) break;
-            if (np + seg_p > max_p) break;
-            if (row_cap > 0) {
-                const int64_t rows = it.row_at(seg + 1) - it.row_at(seg);
-                if (rows < 1 || rows > row_cap) {
-                    RAD_ERR("encoder: one grid of %lld merged rows exceeds the pass capacity of %lld",
-                            (long long)rows, (long long)row_cap);
-                    return RAD_E_STATE;
-                }
-                if (rows > row_cap - merged_rows) {
-                    RAD_DEBUG("encoder: split typed image batch at %lld rows before %lld more",
-                              (long long)merged_rows, (long long)rows);
-                    break;
-                }
-                merged_rows += rows;
+            if (np + seg_p > max_p || pass_rows + seg_rows > max_rows) {
+                if (pass_rows > 0)
+                    RAD_DEBUG("encoder: split image batch at %lld of %lld rows before %lld more",
+                              (long long)pass_rows, (long long)max_rows, (long long)seg_rows);
+                break;
             }
             np += seg_p;
+            pass_rows += seg_rows;
             if (!sep) { seg_grid = g; ++non_sep_segs; }
         }
         if (seg == first) break;
