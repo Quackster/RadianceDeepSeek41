@@ -39,7 +39,8 @@ void r4d_attn_embed_h64_kernel(
     const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
     const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
     const int* __restrict__ cu, int64_t cu_stride, int gqa, float scale,
-    int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld, const int* __restrict__ valid)
+    int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld, const int* __restrict__ valid,
+    int skip_through)
 {
     if (*valid != 1) return;
 
@@ -85,7 +86,7 @@ void r4d_attn_embed_h64_kernel(
 
     const int s0 = cu[(int64_t)seq * cu_stride];
     const int slen = cu[(int64_t)(seq + 1) * cu_stride] - s0;
-    if (slen <= 0 || qb * ROWS >= slen) return;
+    if (slen <= skip_through || qb * ROWS >= slen) return;
 
     const float mul = scale * 1.44269504089f;
 
@@ -318,7 +319,7 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
     const void* q, const void* k, const void* v, void* o,
     const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
     float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
-    const int* valid, RadStream stream)
+    const int* valid, int skip_through, RadStream stream)
 {
 #define E64_LAUNCH(NW, TL, QBS)                                                                 \
     do {                                                                                        \
@@ -327,7 +328,7 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
         hipLaunchKernelGGL((r4d_attn_embed_h64_kernel<(NW), (TL), (QBS), E64_OPT>), grid,       \
                            dim3((NW) * 32), 0, (hipStream_t)stream, (const uint16_t*)q,         \
                            (const uint16_t*)k, (const uint16_t*)v, (uint16_t*)o,                \
-                           cu, cu_stride, gqa, scale, q_ld, k_ld, v_ld, o_ld, valid);           \
+                           cu, cu_stride, gqa, scale, q_ld, k_ld, v_ld, o_ld, valid, skip_through); \
     } while (0)
 
     if (max_seqlen < 768) E64_LAUNCH(8, 64, 1);
