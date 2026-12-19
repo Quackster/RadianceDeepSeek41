@@ -1,3 +1,4 @@
+#include "sched/ds41_pacing.h"
 /* sched_test.cpp -- the scheduler, chunker, step batch, derivations and draft controller, against
  * fakes for core/mem and the device layer (sched_fakes.h).
  */
@@ -4885,6 +4886,89 @@ TEST(a_mixed_step_target_adapts_the_next_mixed_prefill_step) {
 /* The learned limit is a budget for the whole mixed step, not for each prefill independently.
  * Otherwise a burst of N fresh requests can schedule N times the measured safe amount and miss
  * the latency target precisely when the server is busiest. */
+TEST(ds41_mixed_prefill_shares_one_allowance_across_active_writers) {
+    for (const int writers : {1, 2, 4, 7}) {
+        Fixture f(8192, 64, 8192, 32768);
+        f.prog.meta.arch_id = "deepseek41";
+        f.cfg.checkpoint_interval = 8192;
+        f.cfg.max_seqs = 10;
+        f.cfg.mixed_step_target_ms = 920;
+        f.cfg.prefill_interleave = -1;
+        f.cfg.prefill_interleave_share = 1.5;
+        f.cfg.busy_prefill_chunk = 2048;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        for (int i = 0; i < writers; ++i) f.submit(128, 256);
+        f.step_commit();
+        f.submit(12000, 128);
+        f.submit(10000, 128);
+        REQUIRE(f.sch.step() != nullptr);
+        const auto& plan = f.sch.plan();
+        CHECK_EQ(plan.phase, RAD_PHASE_MIXED);
+        CHECK_EQ(plan.n_seq_decode, writers);
+        int64_t rows = 0;
+        int prompts = 0;
+        for (const auto& e : plan.e) if (e.is_prefill) {
+            ++prompts;
+            rows += e.n_tokens;
+        }
+        CHECK_EQ(prompts, 2);
+        CHECK_EQ(rows, writers == 1 ? 2048 : 1536);
+        f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+    }
+}
+
+TEST(ds41_staggers_deep_prefix_admission_while_a_reply_is_running) {
+    Fixture f(32768, 64, 8192, 160000);
+    f.prog.meta.arch_id = "deepseek41";
+    f.prog.meta.n_vocab = 200000;
+    f.prog.meta.n_ctx_train = 160000;
+    f.cfg.checkpoint_interval = 8192;
+    f.cfg.max_seqs = 4;
+    f.cfg.mixed_step_target_ms = 920;
+    f.cfg.prefill_interleave = -1;
+    f.cfg.busy_prefill_chunk = 2048;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    f.submit(128, 128);
+    f.step_commit();
+    f.pc.seed(131072);
+    f.pc.lin = 131072;
+    f.pc.src = 1;
+    const auto first = f.submit(140000, 64);
+    const auto second = f.submit(140000, 64);
+    REQUIRE(first && second);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().n_seq_decode, 1);
+    REQUIRE_EQ(f.sch.plan().e.size(), 2u);
+    const auto& entry = f.sch.plan().e.back();
+    CHECK_EQ(entry.seq, first);
+    CHECK_EQ(entry.ctx_len, 131072);
+    CHECK(entry.n_tokens > 0 && entry.n_tokens <= 832);
+    CHECK_EQ(f.sch.metrics().queue_depth, 1);
+}
+
+TEST(ds41_prefill_pacing_bounds_restore_cost_and_decode_bursts) {
+    using namespace ds41_pacing;
+    for (int q : {16, 32, 64, 128}) {
+        for (int ms : {1, 200, 920, 3000}) {
+            int64_t last = 8192;
+            for (int pos : {131072, 196608, 262144, 524288, 1048576}) {
+                auto cap = initial(pos, ms, 8192, q);
+                CHECK(cap <= last && cap >= q && cap % q == 0);
+                last = cap;
+                CHECK(restore_rows(pos, ms, 0, q) >= q);
+                CHECK_EQ(restore_rows(pos, ms, 8192, q), q);
+            }
+        }
+    }
+    CHECK_EQ(turns(1, 0, 1.5, false, 64, 1, 2), 1);
+    CHECK_EQ(turns(1, .001, 1.5, false, 64, 1, 2), 30);
+    CHECK_EQ(turns(1, .001, 1.5, true, 64, 1, 2), 64);
+    CHECK(turns(1, .05, 1.5, false, 64, 2, 7) > turns(1, .05, 1.5, false, 64, 2, 2));
+    CHECK_EQ(turns(1, .05, .25, false, 64, 2, 7), 5);
+}
+
 TEST(a_mixed_step_target_caps_aggregate_mixed_prefill_rows) {
     Fixture f;
     share_fixture(f, /*busy off: the target controller stands on its own=*/0);
