@@ -3488,6 +3488,12 @@ int Engine::start() {
     RAD_TRY(plan());
     bringup.unlock();
     RAD_TRY(load_weights());
+    // The width of an all-gather must agree even on heterogeneous devices.
+    for (const auto& r : ranks_) {
+        if (r->sampler.has_compact_traversal()) continue;
+        for (auto& peer : ranks_) peer->sampler.disable_compact_traversal();
+        break;
+    }
     RAD_TRY(configure_kv());
 
     bool stage_logged = false;
