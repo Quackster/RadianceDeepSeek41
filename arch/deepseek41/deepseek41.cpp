@@ -529,7 +529,7 @@ struct Model {
     Ds41Vision vis;
     /* The quantiser each dense GEMM waits for (linear()). */
     std::map<rad_op, IqrQOp>           qops;
-    bool fuse_qb = false, dedup_q = true;
+    bool fuse_qb = true, dedup_q = true;
     rad_buf iqr_q8 = 0, iqr_s8 = 0;   /* [max_tok, widest K] i8; [max_tok, widest K / 128] f32 */
     rad_buf qm_q8_d = 0, qm_s8_d = 0, qm_q8_ql = 0, qm_s8_ql = 0;
     int64_t win_bs = 0;
@@ -567,7 +567,7 @@ struct Model {
      * Wider steps run the replicated projection. 0 at one rank. */
     int64_t e_cols = 0, e_n = 0;
     /* Tested speed defaults (RADIANCE_DS41_* unset = on); an explicit value still wins, and
-     * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_DEDUP_Q=0 / RADIANCE_DS41_QKV_MULTI=0 /
+     * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_QKV_MULTI=0 /
      * RADIANCE_DS41_FUSE_CONN=0 / RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0 /
      * RADIANCE_DS41_SPLIT_INDEX=0 / RADIANCE_DS41_CED_COMPACT=0 turn each off. */
     bool ar_pcn4 = true;
@@ -3431,7 +3431,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.trim = step_trims;
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
-    if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_FUSE_CONN"))
@@ -3449,7 +3448,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const double v = std::atof(s);
         if (v > 0.0 && v <= 1e6) m.couple_qtemp = v;
     }
-    if (const char* value = std::getenv("RADIANCE_DS41_QB_NORM")) m.fuse_qb = !std::strcmp(value, "1");
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);

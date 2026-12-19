@@ -1171,8 +1171,6 @@ TEST(ds41_quantised_grouped_output_writes_dense_tiles_then_copies_with_the_actua
 }
 
 TEST(ds41_query_quantiser_reuse_obeys_input_rotation_group_and_intervening_writes) {
-    Ds41Option fuse("RADIANCE_DS41_QB_NORM", "1");
-    Ds41Option reuse("RADIANCE_DS41_DEDUP_Q", "1");
     const auto plain = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     auto rot = plain;
     rad_enc_copy_str(rot.transform, "fwht128");
@@ -1865,7 +1863,6 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
     };
     const Off offs[] = {
         { "RADIANCE_DS41_AR_PCN4", "0", "ar_pcn4 off" },
-        { "RADIANCE_DS41_DEDUP_Q", "0", "dedup_q off" },
         { "RADIANCE_DS41_QKV_MULTI", "0", "qkv_multi off" },
         { "RADIANCE_DS41_STEP_TRIM", "0", "step_trim 0" },
         { "RADIANCE_DS41_COUPLE_QTEMP", "0.6", "couple_qtemp 0.6" },
@@ -1891,7 +1888,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             const SpeedDecl r = declare_speed(0, world);
             REQUIRE_EQ(r.rc, RAD_OK);
             CHECK_EQ(r.ar_pcn4, !is("RADIANCE_DS41_AR_PCN4"));
-            CHECK_EQ(r.dedup_q, !is("RADIANCE_DS41_DEDUP_Q"));
+            CHECK(r.dedup_q);
             CHECK_EQ(r.qkv_multi, !is("RADIANCE_DS41_QKV_MULTI"));
             CHECK_EQ(r.fuse_conn, !is("RADIANCE_DS41_FUSE_CONN"));
             CHECK_EQ(r.gather_ahead, !is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"));
@@ -1909,7 +1906,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             /* The declare graph changes except for settings that only reorder, schedule or pick
              * step launches (DEDUP_Q, ENGRAM_GATHER_AHEAD, AR_PCN4 below four ranks, FUSE_CONN on
              * bf16 weights). */
-            if (is("RADIANCE_DS41_DEDUP_Q") || is("RADIANCE_DS41_FUSE_CONN") ||
+            if (is("RADIANCE_DS41_FUSE_CONN") ||
                 is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD") || is("RADIANCE_DS41_SPLIT_INDEX") ||
                 is("RADIANCE_DS41_CED_COMPACT"))
                 CHECK_EQ(r.graph, base.graph);
@@ -1928,20 +1925,6 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             CHECK(steps_ok(off.steps));
             CHECK(on.hash() != off.hash());
         }
-        if (is("RADIANCE_DS41_DEDUP_Q")) {
-            /* Decode takes the qkv_multi launch while QKV_MULTI is on, so exercise the
-             * quantiser reuse path with QKV_MULTI=0 and compare DEDUP_Q on against off. */
-            SpeedEnv env;
-            env.set("RADIANCE_DS41_QKV_MULTI", "0");
-            StepRun on(0, 4, 256, true);
-            REQUIRE_EQ(on.rc, RAD_OK);
-            CHECK(steps_ok(on.steps));
-            env.set(o.env, o.val);
-            StepRun off(0, 4, 256, true);
-            REQUIRE_EQ(off.rc, RAD_OK);
-            CHECK(steps_ok(off.steps));
-            CHECK(on.hash() != off.hash());
-        }
     }
     /* All old values at once (the settings before this change) and strict numeric parsing. */
     {
@@ -1951,7 +1934,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         const SpeedDecl r = declare_speed(0, 4);
         REQUIRE_EQ(r.rc, RAD_OK);
         CHECK(!r.ar_pcn4);
-        CHECK(!r.dedup_q);
+        CHECK(r.dedup_q);
         CHECK(!r.qkv_multi);
         CHECK(!r.fuse_conn);
         CHECK(!r.gather_ahead);
@@ -1963,7 +1946,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         CHECK(note_has(r, "chain off"));
         CHECK(note_has(r, "step_trim 0"));
         CHECK(note_has(r, "ar_pcn4 off"));
-        CHECK(note_has(r, "dedup_q off"));
+        CHECK(note_has(r, "dedup_q on"));
         CHECK(note_has(r, "qkv_multi off"));
         CHECK(note_has(r, "couple_qtemp 0.6"));
         CHECK(note_has(r, "dspark_cand 16"));
