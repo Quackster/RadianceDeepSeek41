@@ -1971,6 +1971,7 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
         }
         if (!draft && !m.trunk_order.empty()) enabled = true;
     }
+    cfg.allow_mxfp4 = 1;
     if (enabled) {
         if (!draft && m.custom_split) return RAD_E_UNSUPPORTED;
         if (cfg.calib) return RAD_E_UNSUPPORTED;
@@ -1985,7 +1986,6 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
                                                     : nullptr;
             DS_TRY(expert_labels(b, nm, l, L, cfg, g.world, draft, local));
         }
-        cfg.allow_mxfp4 = 1;
     }
     if (!draft && l == 0 && m.moe_cfg0.probed_layer == 0)
         copy_probed_moe(m.moe_cfg0, &cfg);

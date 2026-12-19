@@ -2013,7 +2013,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
     // This arm writes quantised activations even in a BF16 residual stream.
     Geom expert_geom = g;
-    expert_geom.w_bf16 = false;
+    if (c.quantize_expert_input) expert_geom.w_bf16 = false;
     RAD_ARCH_TRY(gq_exp.declare(b, expert_geom, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha, ep_compact ? w.eoff : 0));

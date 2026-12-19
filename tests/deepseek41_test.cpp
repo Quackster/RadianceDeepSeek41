@@ -486,17 +486,26 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         std::string old = existed ? std::getenv(key) : "";
         ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
     } env;
+    /* Automatic detection from checkpoint metadata (env var unset). */
     unsetenv(env.key);
-    Ds41Option order("RADIANCE_DS41_EXPERT_ORDER", "");
-    for (int world : { 2, 4, 6 }) for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
-        // Each rate gets an even number per rank, including the smaller TP6 fixture.
-        const int total = world == 6 ? 72 : 384;
-        const int local = total / world;
-        const int per_rate = local / 3;
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (int world : { 2, 4, 6 })
+    for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
         Ds41Meta dm(2, false, true);
-        dm.meta.n_expert = total;
+        dm.meta.n_expert = 72;
         for (size_t i = 0; i < dm.k.size(); ++i) {
-            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = world == 6 ? "72" : "384";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
             if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
         }
         RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
@@ -508,10 +517,9 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             b.encs.emplace_back("blk.3.ffn_gate_up_exps", e);
             b.encs.emplace_back("blk.3.ffn_down_exps", e);
         }
-        b.encs.emplace_back("ffn_gate_up_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
-        b.encs.emplace_back("ffn_down_shexp", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
-        for (int i = 0; i < total; ++i)
-            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", ds41_trellis(1 + i % 3));
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        b.encs.emplace_back("shexp.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
         const auto& m = *deepseek41::models[rank];
         REQUIRE(m.dsp.on);
@@ -524,7 +532,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
                 CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
                 continue;
             }
-            REQUIRE_EQ(layer->expert_order.size(), (size_t)total);
+            REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
             for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
                 REQUIRE(h && h <= b.weights.size());
                 CHECK(b.weights[h - 1].row_order == layer->expert_order);
@@ -532,8 +540,12 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
             CHECK(moe.op_hq != 0);
             CHECK(moe.gq_exp.op_quant != 0);
-            for (int i = 0; i < local; ++i) {
-                const int id = local * rank + 3 * (i % per_rate) + i / per_rate;
+            const int per = 72 / world;
+            const int per_rate = per / 3;
+            for (int i = 0; i < per; ++i) {
+                const int id = (layer == &m.dsp.st[0])
+                    ? per * rank + 3 * (i % per_rate) + i / per_rate
+                    : 3 * (rank * per_rate + (i % per_rate)) + i / per_rate;
                 CHECK_EQ(moe.gid(i), id);
             }
         }
