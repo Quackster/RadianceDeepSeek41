@@ -1577,3 +1577,7 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 halo_selftest:350 r3d_self
     set_tests_properties(${t} PROPERTIES COST ${c})
   endif()
 endforeach()
+
+if(TEST vision_cache_test)
+  set_tests_properties(vision_cache_test PROPERTIES ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
+endif()

@@ -56,6 +56,7 @@
 #include <thread>
 
 namespace rad {
+namespace ds41vision { class Cache; }
 
 /* While on, the sweeps' pinned staging is kept for the next sweep, for a process that restores
  * models again and again; off frees what is kept. `sweep_buffers_trim` drops what is currently
@@ -745,6 +746,7 @@ private:
 
     /* One scheduler for every rank: one decision per step, one batch, shared by pointer. */
     Scheduler                     sched_;
+    std::shared_ptr<ds41vision::Cache> vision_cache_;  // owned by this model, used by the step thread
     std::unique_ptr<IKVManager>   kv_iface_;
     std::unique_ptr<IPrefixCache> pc_iface_;
 
@@ -760,7 +762,9 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    /* kIssueEarlyModel is model-only, with the matching sampler's tiering tick moved
+     * ahead of the residency snapshot. Only issue_ahead can arm that release. */
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};

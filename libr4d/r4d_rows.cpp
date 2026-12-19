@@ -22,6 +22,7 @@
  * Every row is RAD_DOMAIN_DEVICE: libr4d is a gfx1201 kernel library with no host execution site.
  */
 
+#include "r4d_ds41_qkv.h"
 #include "r4d_plugin.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -2172,6 +2173,11 @@ static const RadConstraint cArMhcPcnHq3[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
+static const RadConstraint cArMhcPcn6[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 6), C_P2P,
+    C_EQ("wire", 0),
+};
 static const RadConstraint cArMhcPcn4Ti8[] = {
     C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
@@ -2594,6 +2600,21 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* l2_clip: bf16 activations and scale, i32 positions, groups of at least one column. */
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 /* The E4M3 store, which GLM-5.3's latent attention cache takes (four columns a thread). */
+/* The scaled window is a distinct kv_store row. Retain the BF16 input halves. */
+static const RadConstraint cKvWindowUE32[] = {
+    C_GE("block_size", 1), C_EQ("head_dim", 256), C_EQ("n_head_kv", 1),
+    C_IN("kv_dtype", "e4m3_ue8m0_32")
+};
+static int ds1214_window_store_shape(const RadParam* p,int np,int i,RadOpdDesc* out) {
+    if(!p || !out || i<0 || i>3 || rad_param_geti(p,np,"head_dim",0)!=256 ||
+       rad_param_geti(p,np,"n_head_kv",0)!=1) return RAD_E_UNSUPPORTED;
+    int rc=r4d_shape_kv_store(p,np,i,out);
+    if(rc==RAD_OK && i==3) {
+        out->dtype=RAD_F8E4M3;
+        out->shape[3]=528;
+    }
+    return rc;
+}
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
 static const RadConstraint cKvStoreStreamedFp8[] = { C_GE("block_size", 1),
                                                      C_IN("kv_dtype", "fp8_e4m3"),
@@ -2768,6 +2789,11 @@ static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("s
 #define D_21 "scatter k and v into the host mirror always and into the ring slot the residency map names"
 #define D_22 "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake"
 #define D_23 "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y"
+
+static const RadConstraint cDs41Qkv[] = { C_GE("M", 1), C_LE("M", 6), C_IN("dtype", "bf16") };
+static int ds41_qkv_launch(const RadArgs* a, RadStream s) {
+    return r4d_ds41_qkv_slice(a, s, r4d_rad_gemm_bf16_m64);
+}
 
 static const RadConstraint cGemmNtMulti[] = {
     C_GE("M", 1), C_DIV("K", 16), C_GE("N0", 1), C_IN("dtype", "bf16"),
@@ -3121,6 +3147,12 @@ ROW_DEV_NOTUNE("attn_combine_h256_f32", "attn_combine", "attn",
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row
  * counts: the angle does not depend on the head, so a thread owns one pair of one token. */
+
+ROW_DEV_NOTUNE("kv_store_ds41_ue8m0_32", "kv_store", "attn",
+    "store a DeepSeek 512-value rotated window row as 512 E4M3 codes and 16 UE8M0 scales",
+    "one head, head_dim=256, 528 bytes per token and mapped slots only",
+    "BF16 input halves, E4M3 bytes, I32 slot mapping",
+    R4D_PRIO_ONLY, cKvWindowUE32, r4d_rad_kv_store_fp8, nullptr, nullptr, nullptr, ds1214_window_store_shape),
 
 ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "scatter k and v into a paged E4M3 cache (GLM-5.3's latent attention), one workgroup a token",
@@ -4787,8 +4819,8 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
   "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
   "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
   "band, the run map in the op's scratch above it",
-  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
-  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
   "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
   "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
   "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
@@ -4854,6 +4886,12 @@ ROW_DEV("gemm_bf16_nt_tiled", "gemm_nt", "gemm",
     "64 < M <= INT_MAX; N >= 128; K%64; bounded row launches; N*K <= UINT32_MAX elements",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R4D_PRIO_GEMM_BF16_TILED, cGemmNtTiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt),
+
+ROW_DEV_NOTUNE("ds41_qkv_slice_bf16", "ds41_qkv_slice", "gemm",
+    "one quarter of the concatenated DeepSeek query and key projections",
+    "M in [1,6], K=5120, bf16, four attention ranks",
+    "bf16 A / W / C, fp32 accumulate, full-width split K",
+    R4D_PRIO_ONLY, cDs41Qkv, ds41_qkv_launch, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "up to three gemm_nt over one or two activations at one M and K, one launch",
@@ -5160,7 +5198,7 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode band, the run map in the op's scratch above it",
-    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+    "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R4D_PRIO_ONLY, cMoeGemmIqr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch, r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr),
 
@@ -5443,6 +5481,12 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm", "n
     "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
     "bf16 in and out; exact ascending-rank fp32 fold into x (the three-rank one-shot's), then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
     R4D_PRIO_ONLY, cArMhcPcn3, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_6rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+    "the six-rank exact all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
+    "exactly 6 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in and out; exact ascending-rank fp32 fold into x (the six-rank one-shot's), then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
+    R4D_PRIO_ONLY, cArMhcPcn6, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr),
 
 ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm", "norm",
     "the four-rank tiered-int8 all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
@@ -6303,7 +6347,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
-        "ar_mhc_post_collapse_rmsnorm_3rank",
+        "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
         "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank",
         "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
@@ -6513,6 +6557,8 @@ extern "C" int rad_kernel_chain(int i) {
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {
+        "kv_store_ds41_ue8m0_32",
+        "ds41_qkv_slice_bf16",
         /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
         "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
         "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",
@@ -6524,7 +6570,8 @@ extern "C" int rad_kernel_chain(int i) {
         "mhc_post_collapse_rmsnorm_had_quant_i8g_bf16",
         /* the sparse attention and the indexer's candidates and short-context select
          * (ar_oneshot_3rank_exact is in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates", "ds41_index_short_sel",
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_attn_sparse_sink_d512_packed",
+        "ds41_index_candidates", "ds41_index_short_sel",
     };
     static const char* const kChainedDs41Shared[] = {
         /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts

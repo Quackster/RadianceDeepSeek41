@@ -6,6 +6,8 @@
 #define RAD_BLOCK_GLM_ROUTER_H
 #include "rad_glm_tp.h"
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
 namespace rad {
 namespace arch {
@@ -23,6 +25,10 @@ struct GlmRouter {
         int vl = 0;
         /* Optional [experts] permutation when the MoE block relabels its experts by rate/heat. */
         const int32_t* row_order = nullptr;
+        /* Opt in to splitting prefill routing by rows: each rank routes a contiguous run of the
+         * chunk's rows in full and the ranks join the selected ids and weights. Needs a world of
+         * two or more whose column split covers the expert columns. */
+        bool prefill_rows = false;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -37,6 +43,102 @@ struct GlmRouter {
     rad_weight projection = 0, correction = 0, correction_vl_w = 0;
     rad_op op_project = 0, op_select = 0, op_select_vl = 0;
     SplitF32Proj split{};
+
+    /* Each rank selects the top six from all 384 experts for its contiguous run of token rows,
+     * then the ranks join just the IDs and weights: 2 * top_k words per row instead of `experts`
+     * logits each. Keep the existing full projection and selection (including correction and
+     * normalization): a row belongs to one rank, so every value is the replicated path's.
+     * A run of eight rows fills both a GEMM tile and whole 16-byte gather words, so each rank's
+     * run is a multiple of eight and only the last one can be short. */
+    rad_buf row_ids = 0, row_weights = 0;
+    rad_op zero_ids = 0, zero_weights = 0, gather_ids = 0, gather_weights = 0;
+    rad_op copy_ids = 0, copy_weights = 0;
+
+    /* Rows a rank takes: the share rounded up to a whole 8-row run, so world * pitch covers every
+     * row and the gather's per-rank slice is a whole number of words. */
+    static int64_t row_pitch(int64_t n, int64_t world) {
+        return ((n + 8 * world - 1) / (8 * world)) * 8;
+    }
+
+    int declare_rows(RadBuilder* b, Names& nm, const char* name) {
+        /* The rank count is not a limit of this path: each rank projects and selects its own rows
+         * in full, and the join is an all_gather whose shape rule sizes the message from
+         * world * numel and whose kernels are per rank count (r4d_rows.cpp's ar_gather_2rank,
+         * ar_gather_4rank, ar_gather_8rank). What it does need is the column split beside it --
+         * short steps route through that, so a rank must hold a whole number of expert columns. */
+        if (!c.prefill_rows || g.world < 2 || !g.wire_exact || g.n_embd != 5120 ||
+            c.experts != 384 || c.top_k != 6 || c.groups != 1 || !c.score ||
+            std::strcmp(c.score, "sqrtsoftplus") || split.cols * g.world != c.experts)
+            return RAD_OK;
+        /* The sizing declarations include bands below the runtime threshold.
+         * Keep the same handles in all bands, with views bounded by each band. */
+        const int64_t n = std::min<int64_t>(c.rows, 8192);
+        const int64_t pitch = std::min(n, row_pitch(n, g.world));
+        row_ids = decl_b(b, nm.f("%s.row_ids", name), RAD_I32, { g.world * pitch, c.top_k });
+        row_weights = decl_b(b, nm.f("%s.row_weights", name), RAD_F32, { g.world * pitch, c.top_k });
+        if (!row_ids || !row_weights) return RAD_E_INVAL;
+        auto zero = [&](rad_buf dst, const char* dtype) {
+            return rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, pitch),
+                           RAD_INT("n", c.top_k), RAD_STR("dtype", dtype),
+                           RAD_F64("value", 0.0)), RAD_NOWEIGHTS),
+                      {}, { dst });
+        };
+        auto gather = [&](rad_buf src, rad_buf dst) {
+            /* all_gather moves bytes. f32 specifies the wire word size for
+             * both payloads. The IDs stay i32 through selection and copy. */
+            return rw(b, RAD_OP(b, "all_gather", RAD_PARAMS(RAD_INT("world_size", g.world),
+                           RAD_RANGE("numel", c.top_k, pitch * c.top_k),
+                           RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+                      { src }, { dst });
+        };
+        zero_ids = zero(w.ids, "i32");
+        zero_weights = zero(w.weights, "f32");
+        gather_ids = gather(w.ids, row_ids);
+        gather_weights = gather(w.weights, row_weights);
+        copy_ids = cast_op(b, n, c.top_k, "i32", "i32", row_ids, w.ids);
+        copy_weights = cast_op(b, n, c.top_k, "f32", "f32", row_weights, w.weights);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "radiance: glm_router: row-split prefill routing declared "
+                         "(world=%d, cols/rank=%lld, rows<=%lld)\n",
+                         (int)g.world, (long long)split.cols, (long long)n);
+        }
+        return zero_ids && zero_weights && gather_ids && gather_weights && copy_ids && copy_weights
+                   ? RAD_OK : RAD_E_INVAL;
+    }
+
+    bool step_rows(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first) const {
+        if (!gather_ids || rows < 1024 || rows > 8192 || rows > c.rows || first || output_first)
+            return false;
+        const auto* b = rad_batch(ctx);
+        if (!b || b->phase != RAD_PHASE_PREFILL || b->n_seq != 1 || b->n_tok != rows ||
+            b->n_seq_decode || b->n_tok_decode || b->draft_pass || b->n_spec || b->n_bidi ||
+            b->n_mm_rows || b->vl_mask || b->gen || b->score_only || b->control_vector ||
+            b->lora_slot || b->n_plugin_words || b->enc_n_patch || b->enc || b->ckpt_cut ||
+            b->n_checkpoints)
+            return false;
+        /* At least 1024 rows puts every rank above the 64-row tile
+         * threshold, even after trimming the final rank's run. Both
+         * projection widths use the same 8-by-4 FP32 reduction. */
+        const int64_t pitch = row_pitch(rows, g.world), off = g.rank * pitch;
+        const int64_t count = std::min(pitch, rows - off);
+        RAD_ISSUE_N(ctx, op_project, count, brow_slice(w.input, off, count, g.n_embd),
+                    RAD_W(projection), brows(w.logits, count));
+        if (count < pitch) {
+            RAD_ISSUE_N(ctx, zero_ids, pitch, brows(w.ids, pitch));
+            RAD_ISSUE_N(ctx, zero_weights, pitch, brows(w.weights, pitch));
+        }
+        select(ctx, count);
+        RAD_ISSUE_N(ctx, gather_ids, pitch * c.top_k, brows(w.ids, pitch),
+                    brows(row_ids, g.world * pitch));
+        RAD_ISSUE_N(ctx, gather_weights, pitch * c.top_k, brows(w.weights, pitch),
+                    brows(row_weights, g.world * pitch));
+        RAD_ISSUE_N(ctx, copy_ids, rows, brows(row_ids, rows), brows(w.ids, rows));
+        RAD_ISSUE_N(ctx, copy_weights, rows, brows(row_weights, rows), brows(w.weights, rows));
+        return true;
+    }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, const char* name,
                 const Config& cfg, const Wire& wire, const Src& src) {
@@ -120,6 +222,7 @@ struct GlmRouter {
                    { w.logits }, { w.ids, w.weights });
             if (!op_select_vl) return RAD_E_INVAL;
         }
+        RAD_ARCH_TRY(declare_rows(b, nm, name));
         return op_project && op_select ? RAD_OK : RAD_E_INVAL;
     }
     bool masked() const { return op_select_vl != 0; }
@@ -148,6 +251,7 @@ struct GlmRouter {
                     brow_slice(w.weights, output_first, rows, c.top_k));
     }
     void step(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first = 0) const {
+        if (step_rows(ctx, first, rows, output_first)) return;
         project(ctx, first, rows, output_first);
         select(ctx, rows, output_first);
     }

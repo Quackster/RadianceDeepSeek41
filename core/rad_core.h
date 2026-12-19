@@ -1179,6 +1179,14 @@ struct Config {
      * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
+    /* --expert-fast-adapt: short-history placement for TP6 top-6 expert parallelism. */
+    bool    expert_fast_adapt = false;
+    /* --expert-early-promote: wait for previous decode work before taking the
+     * next pipelined trunk's residency snapshot. Requires --expert-fast-adapt. */
+    bool    expert_early_promote = false;
+    /* --prefill-map-cold: on continued prompts, leave pooled experts unused in the preceding
+     * chunk at their mapped addresses instead of copying them to the staging ring. */
+    bool    prefill_map_cold = false;
 
     /* The expert slab's standing working reserve, per slab class, trimmed for a rank whose
      * experts mostly sit in the host pool (every free slot there is a resident expert not held).
@@ -1283,6 +1291,11 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
+    /* --prefill-short-first: use a smaller first chunk on a cold prefill to give the last
+     * chunk enough rows to use the same staging ring. Only under --prefix-resume nearest. */
+    bool    prefill_short_first = false;
+    /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
+    bool    prefill_tail_64 = false;
     /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
      * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,

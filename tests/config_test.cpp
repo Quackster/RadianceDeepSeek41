@@ -492,6 +492,28 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+TEST(expert_fast_adapt_is_opt_in) {
+    Config c;
+    CHECK(!c.expert_fast_adapt);
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(c.expert_fast_adapt);
+}
+
+TEST(early_promotion_is_a_separate_opt_in) {
+    Config c;
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(!c.expert_early_promote);
+    CHECK_EQ(parse({ "--expert-early-promote" }, &c), RAD_OK);
+    CHECK(c.expert_early_promote);
+}
+
+TEST(prefill_map_cold_is_opt_in) {
+    Config c;
+    CHECK(!c.prefill_map_cold);
+    CHECK_EQ(parse({ "--prefill-map-cold" }, &c), RAD_OK);
+    CHECK(c.prefill_map_cold);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;
@@ -526,6 +548,10 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
+    CHECK(!d.prefill_tail_64);
+    Config margin;
+    CHECK_EQ(parse({ "--prefill-tail-64" }, &margin), RAD_OK);
+    CHECK(margin.prefill_tail_64);
     CHECK(d.prefill_tail_snapshot);
     Config t;
     CHECK_EQ(parse({ "--prefill-tail-snapshot", "off" }, &t), RAD_OK);

@@ -39,7 +39,7 @@ int Ctx::init(const CtxDesc& d) {
     /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
-    rowpf_.reserve(4096);
+    rowpf_.reserve(4096, row_prefetch_on_);
     /* Engram gather-ahead (issue.cpp): on by default unless RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0;
      * the arch declares the ahead ids and the gather's ahead_buf param only when its own flag is on. */
     gather_ahead_on_ = [] {

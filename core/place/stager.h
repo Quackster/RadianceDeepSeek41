@@ -123,6 +123,16 @@ public:
      * arms for, so this step's trunk pass stages that pass's first layers. */
     void set_next_prefill(bool more) { next_prefill_ = more; }
 
+    /* Optional host counts from the preceding step. A missing or unfinished histogram returns
+     * null immediately. These counts guide copies only: every expert remains readable. */
+    using History = const int32_t* (*)(void* ud, int step, int32_t layer, int64_t* n_expert);
+    void set_history(History history, void* ud) { history_ = history; history_ud_ = ud; }
+    void set_sequence(const std::vector<uint64_t>* seqs) {
+        single_ = seqs && seqs->size() == 1;
+        if (!single_ || seq_ != seqs->front()) previous_step_ = -1;
+        if (single_) seq_ = seqs->front();
+    }
+
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
@@ -138,6 +148,17 @@ public:
     int  end_pass(RadStream s) override;
 
 private:
+    History history_ = nullptr;
+    void* history_ud_ = nullptr;
+    const Plan* plan_ = nullptr;
+    bool single_ = false;
+    uint64_t seq_ = 0;
+    int previous_step_ = -1;
+    int64_t previous_end_ = 0;
+    bool use_history_ = false;
+    std::vector<std::vector<int32_t>> selected_;  /* per layer, valid for this pass only */
+    void select_units(const RadBatch& b);
+
     using Layer = StagedLayer;
     std::vector<Layer>   layers_;      /* the routed layers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */

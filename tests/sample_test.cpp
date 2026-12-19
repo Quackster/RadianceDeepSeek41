@@ -2136,6 +2136,49 @@ TEST(a_greedy_row_over_a_split_vocabulary_is_staged_as_a_chain_row) {
     CHECK_EQ(p[1].top_k, 1);
 }
 
+TEST(short_traversal_preserves_full_candidate_admission_and_sizes_the_collective_per_rank) {
+    Registry reg;
+    for (const char* name : { "libref.so", "spechub.so" }) {
+        const auto path = home() + "/kernels/" + name;
+        if (reg.load_plugin(path, 0) < 0) ARTIFACT_MISSING(path);
+    }
+    for (int world : {2, 4, 6, 8}) {
+        RadModelMeta meta{};
+        meta.arch_id = meta.name = "short_candidates";
+        RadBuildCtx bc{};
+        bc.world_size = world;
+        bc.max_seqs = 2;
+        bc.max_tok = 12;
+        bc.max_ctx = 64;
+        bc.max_spec = 5;
+        bc.scope = "";
+        Builder b(reg, meta, bc);
+        Sampler s;
+        SamplerConfig cfg;
+        cfg.n_vocab = 2048 * world;
+        cfg.n_vocab_local = 2048;
+        cfg.world_size = world;
+        cfg.max_seqs = 2;
+        cfg.max_hist = 16;
+        cfg.max_spec = 5;
+        cfg.max_tok = 12;
+        cfg.draft_coupling = cfg.draft_verify_traversal = true;
+        REQUIRE_EQ(s.declare(&b, cfg), RAD_OK);
+        int found = 0;
+        for (const auto& buf : b.program().buffers) {
+            if (buf.name != "sampler.short_gathered") continue;
+            ++found;
+            CHECK_EQ(buf.decl.shape[0], 6);
+            CHECK_EQ(buf.decl.shape[1], 2 * 32 * world);
+        }
+        CHECK_EQ(found, 1);
+        auto sp = greedy_params();
+        sp.top_k = 33;
+        std::string why;
+        CHECK_OK(s.check_request(sp, &why));
+    }
+}
+
 /* Over a split vocabulary the merge holds every rank's candidates in one workgroup, 4096 pairs at
  * most (kSampleMergeCandidates, libr4d's sample_merge_topk). At two and four ranks the default
  * width of 1024 a rank fits; at eight it would ask 8192 and the step's merge would find no kernel,

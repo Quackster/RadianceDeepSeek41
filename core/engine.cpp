@@ -3,6 +3,7 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#include "place/early_tiering.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -1332,7 +1333,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
  * (Ctx::run_step syncs the residency table once at its top), so a mid-step table edit would be
  * seen by some issues and not others.
  *
- * It runs once per step, after the step's forward pass is queued:
+ * It runs once per step, normally after the step's forward pass is queued.
+ * With --expert-early-promote, eligible ahead releases run it before run_step
+ * instead, and their sampler-only release consumes the tick (issue_ahead).
  *
  *   - After, so it runs under the pass instead of in front of it (ahead of a draft pass the
  *     device is idle). Its changes cannot reach the pass just issued: table edits apply at the
@@ -1550,6 +1553,7 @@ void Engine::xstats_close() {
 
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
+    EarlyTiering tiering;
     Rank& r = *ranks_[(size_t)index];
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
@@ -1572,11 +1576,21 @@ void Engine::rank_loop(int index) {
                 continue;
             }
             b = mine;
-            const int what = issue_what_.load(std::memory_order_acquire);
+            const int release = issue_what_.load(std::memory_order_acquire);
+            const bool early = release == kIssueEarlyModel;
+            const int what = early ? kIssueModel : release;
+            const bool paired = tiering.take(b->step, what == kIssueSampler);
             /* --expert-stats files each pass's step kind for the drain, which reads it a step or
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
+            if (early) {
+                /* Before Ctx takes the residency snapshot. Every previous pass has
+                 * returned from run_step and closed its staging pass. Each rank still
+                 * retires only its own completed DMA and keeps its acquire waits. */
+                tiering_dispatch(r, b->step);
+                tiering.arm(b->step);
+            }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
@@ -1605,7 +1619,7 @@ void Engine::rank_loop(int index) {
                 }
             }
             /* Behind the pass, once a step: see tiering_dispatch. */
-            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel)
+            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel && !paired)
                 tiering_dispatch(r, b->step);
 
         }
@@ -1674,6 +1688,10 @@ int Engine::prepare_release(const RadBatch* b) {
 
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
+    static std::atomic<bool> early_entry_logged{false};
+    if (cfg_.expert_early_promote && !early_entry_logged.exchange(true))
+        RAD_INFO("early-promote: issue_ahead pipelining=%d serial=%d block=%d spec=%d",
+                 (int)pipelining_, (int)serial_drafting(), (int)block_drafting(), cfg_.n_spec);
     if (!pipelining_) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
@@ -1690,11 +1708,39 @@ int Engine::issue_ahead(const RadBatch** out) {
     }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
+    static std::atomic<bool> early_ahead_logged{false};
+    if (cfg_.expert_early_promote && !early_ahead_logged.exchange(true))
+        RAD_INFO("early-promote: first ahead batch phase=%d seq=%d rows=%d out=%d draft=%d spec=%d",
+                 (int)nb->phase, nb->n_seq, nb->n_tok, nb->n_out, nb->draft_pass, nb->n_spec);
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
-    issue_what_.store(kIssueModel, std::memory_order_release);
+    /* All ranks are parked, and mark_step_end has enqueued the prior step's
+     * final event. Give in-flight copies time to land before the next model
+     * snapshot. This host wait is a pacing decision. Only Mover::retire can
+     * establish that a particular copy is ready on a particular rank. */
+    const bool early = cfg_.expert_early_promote && !embedding_ &&
+        EarlyTiering::eligible(*nb, cfg_.tp) &&
+        std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+            return EarlyTiering::ready((int)rank->program.meta.n_layers, rank->ctx.n_route_layers(),
+                                       rank->heat.enabled(), rank->mover.dma_active());
+        });
+    if (early) RAD_TRY(rad_event_sync(step_end_));
+    static std::atomic<bool> early_promote_logged{false};
+    if (early && !early_promote_logged.exchange(true))
+        RAD_INFO("early-promote: engaged at tp=%d (step=%d, decode rows=%d); placement tick moved "
+                 "ahead of the model release", cfg_.tp, nb->step, nb->n_tok);
+    static std::atomic<bool> early_eligible_logged{false};
+    if (cfg_.expert_early_promote && EarlyTiering::eligible(*nb, cfg_.tp) &&
+        !early_eligible_logged.exchange(true)) {
+        const Rank& r = *ranks_.front();
+        RAD_INFO("early-promote: first eligible batch step=%d rows=%d out=%d draft=%d; "
+                 "ready trunk=%d routes=%d heat=%d dma=%d", nb->step, nb->n_tok, nb->n_out,
+                 nb->draft_pass, (int)r.program.meta.n_layers, r.ctx.n_route_layers(),
+                 (int)r.heat.enabled(), (int)r.mover.dma_active());
+    }
+    issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
@@ -2049,6 +2095,10 @@ int Engine::step_loop() {
             step_watch.progress();
         }
         const bool tp_shared = tp_gate_contended(tp_cards);
+        static std::atomic<bool> early_shared_logged{false};
+        if (cfg_.expert_early_promote && !early_shared_logged.exchange(true))
+            RAD_INFO("early-promote: step loop tp_shared=%d pipelining=%d", (int)tp_shared,
+                     (int)pipelining_);
 
         gpu_work_pending = true;
         if (!issued) {
@@ -3504,6 +3554,8 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+    const auto* seqs = cfg_.prefill_map_cold && b->phase == RAD_PHASE_PREFILL
+                           ? sched_.step_seqs(b) : nullptr;
     for (auto& r : ranks_) {
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
@@ -3529,6 +3581,7 @@ int Engine::arena_step(const RadBatch* b) {
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
+        if (cfg_.prefill_map_cold) r->stager.set_sequence(seqs);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
@@ -3554,7 +3607,16 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    /* With a single decoder, lend idle pages sooner to rebuild its expert set.
+     * This runs after commit, so use the live queues, never the previous plan.
+     * A new arrival still reclaims its pages synchronously in arena_step. */
+    const uint64_t elapsed = now_ns - arena_floor_ns_;
+    if (arena_last_ < arena_floor_ &&
+        (elapsed > 2000000000ull ||
+         (cfg_.expert_fast_adapt && arena_last_ <= 256 && elapsed > 160000000ull &&
+          std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+              return rank->plan.adapt_trunk_layers > 0;
+          }) && sched_.lone_decode()))) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

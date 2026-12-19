@@ -3557,6 +3557,19 @@ int Engine::start() {
                                    base + r->program.arena_stage_off,
                                    r->arena_low_off >= 0 ? base + r->arena_low_off : nullptr,
                                    r->program.arena_stage_bytes, top_level + 1));
+            if (cfg_.prefill_map_cold) {
+                /* next_histogram checks the completion event without waiting. Only inspect
+                 * the preceding step and leave every bank for heat and expert statistics. */
+                r->stager.set_history([](void* ud, int step, int32_t layer, int64_t* n) -> const int32_t* {
+                    const Ctx& ctx = *(const Ctx*)ud;
+                    const int bank = ctx.next_histogram(layer, step - 1, step + 1);
+                    if (bank < 0 || ctx.last_histogram_reports(layer, bank) != 1) return nullptr;
+                    const RadRouting* rt = ctx.last_routing(layer);
+                    if (!rt || rt->n_expert > ctx.route_n_expert()) return nullptr;
+                    *n = rt->n_expert;
+                    return ctx.last_histogram(layer, bank);
+                }, &r->ctx);
+            }
             /* Once, from the first rank with a ring (an uneven world's ranks size their own). */
             if (r->stager.enabled() && !stage_logged) {
                 stage_logged = true;

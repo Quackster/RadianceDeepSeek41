@@ -1075,6 +1075,19 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::place_turnover_floor, -1, 1 << 20,
                 [](const Config& c) { return c.place_turnover_floor < 0 ? std::string("-1 (32)")
                                                                           : num_s(c.place_turnover_floor); }),
+        opt_flag("--expert-fast-adapt",
+                 "use short routing history and scaled shadow caps for DeepSeek V4.1\n"
+                 "                                    expert placement (no disk tier). Use a decode profile\n"
+                 "                                    to seed the history. Off by default", &Config::expert_fast_adapt),
+        opt_flag("--expert-early-promote",
+                 "run the placement tick before the next pipelined decode\n"
+                 "                                    on one sequence. Adds a host wait. Off by default",
+                 &Config::expert_early_promote),
+        opt_flag("--prefill-map-cold",
+                "on long single-sequence prefills, leave pooled experts unused\n"
+                "                                    in the preceding chunk in pinned memory. Saves staging\n"
+                "                                    traffic when routing is sparse and stable, but a newly\n"
+                "                                    used expert reads over the link. Off by default", &Config::prefill_map_cold),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",
@@ -1104,6 +1117,15 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-tail-64",
+                 "leave 64 to 79 trailing tokens after a linear checkpoint\n"
+                 "                                    on 16-token nearest-resume grids. May add one prefill\n"
+                 "                                    step. Off by default", &Config::prefill_tail_64),
+        opt_flag("--prefill-short-first",
+                "rebalance a lone cold prompt's first and last chunks before\n"
+                "                                    its first checkpoint. Leaves at least half a step for the\n"
+                "                                    last chunk without adding a step. Needs --prefix-resume\n"
+                "                                    nearest. Off by default", &Config::prefill_short_first),
         opt_bool("--prefill-span-first", "MODE",
                 "off (default) | on -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
