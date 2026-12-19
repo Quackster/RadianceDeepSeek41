@@ -3517,6 +3517,12 @@ int Engine::start() {
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
         r->mover.bind_lane1(r->ctx.lane1_slot());
+        // configure_kv cannot predict whether the DMA address checks in
+        // bind_compute_stream will succeed. When the mover retained its
+        // maintenance stream, KV can use it without opening another queue.
+        if (!r->mover.shares_compute_stream())
+            r->tierx.borrow_transfer_stream(r->mover.transfer_stream(), r->ctx.stream(),
+                                            *r->ctx.lane1_slot());
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). After load and
