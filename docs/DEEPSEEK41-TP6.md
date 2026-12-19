@@ -27,7 +27,7 @@ Keep the checkpoint, expert order, prompt bytes, batch limits, seeds and cache l
 | Option | Exercise | Check |
 |---|---|---|
 | `--prefill-map-cold` | Two successive text chunks of at least 2,048 tokens. Change the subject of the second chunk so new experts can be selected. | Compare routes, staged bytes, device reads over the link and total prefill time. |
-| `--prefill-short-first` | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
+| Cold-chunk balance | With `--prefix-resume nearest`, a 65,536-token checkpoint interval and an 8,192-token budget, try 8,193, 16,384, 19,005 and 65,535 cold tokens. The first and final chunks balance automatically when a staging ring is active. | Compare step counts and outputs. Repeat from a saved prefix to exercise the fallback. |
 | `RADIANCE_DS41_SPLIT_INDEX=1` | Compare 2,048, 4,096 and 8,192 rows against an ineligible uneven height. | Check selected positions after the gather and rank participation, including ranks 4 and 5. |
 | `RADIANCE_DS41_ROUTE_ROWS=1` | Run 1,023, 1,024, 4,097 and 8,192 rows at TP2, TP4 and TP6. | Compare selected IDs and weights after removing rank padding. |
 | `RADIANCE_DS41_QKV_SHARD=1` | Use three and six linear verification rows at TP4 and TP6, then repeat with multiple sequences. | Compare reconstructed projections, logits and verification time including the native gather and both pitched copies. |
