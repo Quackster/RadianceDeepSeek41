@@ -1344,8 +1344,7 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
      * from --tp-wire-min-kb up, which here are the prefill chunks'). A world or a message libr4d has
      * no lossy row for stops the start by name. */
     g.wire_exact = ctx->tp_wire_lossy ? 0 : 1;
-    const char* pcn6 = std::getenv("RADIANCE_DS41_AR_PCN6");
-    m.ar_pcn6 = g.world == 6 && g.wire_exact && pcn6 && !std::strcmp(pcn6, "1");
+    m.ar_pcn6 = g.world == 6 && g.wire_exact;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 ? RAD_E_INVAL : RAD_OK;
 }

@@ -1427,15 +1427,8 @@ TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
 }
 
 TEST(ds41_exact_tp6_fuses_both_reductions_on_every_rank_only_for_short_steps) {
-    struct Env {
-        const char* key = "RADIANCE_DS41_AR_PCN6";
-        bool existed = std::getenv(key) != nullptr;
-        std::string old = existed ? std::getenv(key) : "";
-        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
-    } env;
     for (int rank = 0; rank < 6; ++rank) {
-        for (bool exact : {false, true}) for (bool enabled : {false, true}) {
-            setenv(env.key, enabled ? "1" : "0", 1);
+        for (bool exact : {false, true}) {
             Ds41Meta dm(2, false, false, 4);
             RadBuilder b;
             b.kv_block = 2;
@@ -1449,7 +1442,7 @@ TEST(ds41_exact_tp6_fuses_both_reductions_on_every_rank_only_for_short_steps) {
                 REQUIRE(steps_ok(passes));
                 auto ops = issued_ops(b, *passes[0]);
                 CHECK_EQ(count_issued(ops, "ar_mhc_post_collapse_rmsnorm"),
-                         exact && enabled && rows <= 32 ? 7 : 0);
+                         exact && rows <= 32 ? 7 : 0);
             }
         }
     }
