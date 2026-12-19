@@ -882,8 +882,6 @@ constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
     return (L == 16u && bits >= 3u && bits <= 6u) || low_pack_form(bits, L);
 }
 
-}
-
 struct Launch {
     const int8_t* x;
     const float* xs;

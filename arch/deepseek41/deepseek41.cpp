@@ -2891,9 +2891,21 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                        {}, { d.attn_out }, { d.attn_out });
     /* DSpark has its own streams and gates, including on attention-zero ranks. The post
      * consumes the attention gates before mix_f can overwrite them. */
-            m.couple_qtemp = temp;
-        }
+    L.pcn_f = fused(b, "mhc_post_collapse_rmsnorm",
+                    { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
+                      RAD_F64("eps", c.eps), RAD_STR("dtype", "bf16") },
+                    { L.ffn_norm }, { d.attn_out, d.h0, d.post, d.comb, d.pre_a }, { d.h1, d.x, d.act.x });
+    if (!L.pcn_f) L.pcn_f = post_collapse_norm(b, m, Q, L.ffn_norm, d.attn_out, d.h0, d.h1, d.pre_a,
+                                               d.x, d.act.x, d.post, d.comb);
+    if (!L.pcn_f) L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
+    L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
+    if (L.pcn_f && L.ar_attn && g.world == 4 && m.ar_pcn4) {
+        const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+        L.ar_pcn_f = ar_post_collapse_norm(b, m, Q, wmode, L.ffn_norm, d.attn_out, d.h0, d.post,
+                                           d.comb, d.h1, d.pre_a, d.x, d.act.x);
     }
+    if (!L.pcn_f) L.cn_f = collapse_norm(b, m, Q, L.ffn_norm, d.h1, d.pre_a, d.x, d.act.x);
+    if (!L.pcn_f && !L.cn_f) {
         L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
         L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
     }
